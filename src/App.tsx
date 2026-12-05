@@ -4,6 +4,7 @@ import { LoginView } from './client/components/auth/LoginView';
 import { ForcePasswordChangeView } from './client/components/auth/ForcePasswordChangeView';
 import { AppShell } from './client/components/layout/AppShell';
 import { OverviewView, type NavSection } from './client/components/dashboard/OverviewView';
+import { WebFilesView } from './client/components/files/WebFilesView';
 import { SharesView } from './client/components/shares/SharesView';
 import { DirectoriesView } from './client/components/directories/DirectoriesView';
 import { SambaUsersView } from './client/components/users/SambaUsersView';
@@ -15,11 +16,25 @@ function WorkspaceApp() {
   const { user, loading, hasPermission } = useAuth();
   const [section, setSection] = useState<NavSection>('overview');
   const [prefillSharePath, setPrefillSharePath] = useState<string | null>(null);
+  const [openFileShareId, setOpenFileShareId] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState(false);
+
+  const isOperatorOrAdmin =
+    hasPermission('shares:read') ||
+    hasPermission('users:read') ||
+    hasPermission('logs:read') ||
+    hasPermission('rbac:manage') ||
+    hasPermission('directories:browse');
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    if (user && !isOperatorOrAdmin && hasPermission('files:access')) {
+      setSection('files');
+    }
+  }, [user, isOperatorOrAdmin, hasPermission]);
 
   if (loading) {
     return (
@@ -42,27 +57,41 @@ function WorkspaceApp() {
     setSection('shares');
   };
 
+  const handleOpenShareFiles = (shareId: string) => {
+    setOpenFileShareId(shareId);
+    setSection('files');
+  };
+
+  const effectiveSection: NavSection =
+    !isOperatorOrAdmin && hasPermission('files:access') ? 'files' : section;
+
   return (
     <AppShell
-      activeSection={section}
+      activeSection={effectiveSection}
       onSelectSection={setSection}
       darkMode={darkMode}
       onToggleTheme={() => setDarkMode((prev) => !prev)}
     >
-      {section === 'overview' && <OverviewView onNavigate={setSection} />}
-      {section === 'shares' && hasPermission('shares:read') && (
+      {effectiveSection === 'overview' && isOperatorOrAdmin && (
+        <OverviewView onNavigate={setSection} />
+      )}
+      {effectiveSection === 'files' && hasPermission('files:access') && (
+        <WebFilesView initialShareId={openFileShareId} />
+      )}
+      {effectiveSection === 'shares' && hasPermission('shares:read') && (
         <SharesView
           prefillPath={prefillSharePath}
           onClearPrefill={() => setPrefillSharePath(null)}
+          onOpenShareFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
         />
       )}
-      {section === 'directories' && hasPermission('directories:browse') && (
+      {effectiveSection === 'directories' && hasPermission('directories:browse') && (
         <DirectoriesView onShareDirectory={handleShareDirectory} />
       )}
-      {section === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
-      {section === 'logs' && hasPermission('logs:read') && <LogsView />}
-      {section === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
-      {section === 'packaging' && <PackagingView />}
+      {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
+      {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
+      {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
+      {effectiveSection === 'packaging' && isOperatorOrAdmin && <PackagingView />}
     </AppShell>
   );
 }

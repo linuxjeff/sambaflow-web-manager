@@ -7,6 +7,7 @@ import express from 'express';
 import { serverConfig } from './src/server/config.ts';
 import { authRouter } from './src/server/routes/authRoutes.ts';
 import { directoriesRouter } from './src/server/routes/directoriesRoutes.ts';
+import { filesRouter } from './src/server/routes/filesRoutes.ts';
 import { logsAndSystemRouter } from './src/server/routes/logsAndSystemRoutes.ts';
 import { rbacRouter } from './src/server/routes/rbacRoutes.ts';
 import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
@@ -49,6 +50,7 @@ async function bootstrap(): Promise<void> {
   app.use('/api/rbac', rbacRouter);
   app.use('/api/shares', sharesRouter);
   app.use('/api/directories', directoriesRouter);
+  app.use('/api/files', filesRouter);
   app.use('/api/samba', sambaUsersRouter);
   app.use('/api', logsAndSystemRouter);
 

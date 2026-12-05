@@ -47,6 +47,7 @@ const ALL_PERMISSIONS: PermissionKey[] = [
   'service:control',
   'rbac:manage',
   'config:export',
+  'files:access',
 ];
 
 function createInitialState(shareRoot: string): PersistedState {
@@ -106,6 +107,7 @@ function createInitialState(shareRoot: string): PersistedState {
           'permissions:manage',
           'logs:read',
           'service:control',
+          'files:access',
         ],
         isSystem: true,
         createdAt: now,
@@ -114,7 +116,22 @@ function createInitialState(shareRoot: string): PersistedState {
         id: 'profile-auditor',
         name: 'Auditor de Conformidade',
         description: 'Leitura de compartilhamentos, usuários, logs em tempo real e exportação de smb.conf.',
-        permissions: ['shares:read', 'directories:browse', 'users:read', 'logs:read', 'config:export'],
+        permissions: [
+          'shares:read',
+          'directories:browse',
+          'users:read',
+          'logs:read',
+          'config:export',
+          'files:access',
+        ],
+        isSystem: true,
+        createdAt: now,
+      },
+      {
+        id: 'profile-web-files',
+        name: 'Usuário de Arquivos Web',
+        description: 'Acesso simplificado pelo navegador para baixar e enviar arquivos apenas nos compartilhamentos autorizados.',
+        permissions: ['files:access'],
         isSystem: true,
         createdAt: now,
       },
@@ -348,15 +365,57 @@ class StateStore {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw) as PersistedState;
         if (parsed && Array.isArray(parsed.profiles) && Array.isArray(parsed.shares)) {
-          // Backfill password policy fields on pre-existing persisted records
+          // Backfill password policy fields and web files profile/permission on existing persisted state
+          let migrated = false;
+          for (const p of parsed.profiles ?? []) {
+            if (
+              (p.id === 'profile-super-admin' ||
+                p.id === 'profile-samba-operator' ||
+                p.id === 'profile-auditor') &&
+              !p.permissions.includes('files:access')
+            ) {
+              p.permissions.push('files:access');
+              migrated = true;
+            }
+          }
+          if (!parsed.profiles.some((p) => p.id === 'profile-web-files')) {
+            parsed.profiles.push({
+              id: 'profile-web-files',
+              name: 'Usuário de Arquivos Web',
+              description:
+                'Acesso simplificado pelo navegador para baixar e enviar arquivos apenas nos compartilhamentos autorizados.',
+              permissions: ['files:access'],
+              isSystem: true,
+              createdAt: new Date().toISOString(),
+            });
+            migrated = true;
+          }
           for (const u of parsed.panelUsers ?? []) {
-            if (typeof u.mustChangePassword !== 'boolean') u.mustChangePassword = false;
-            if (typeof u.passwordMaxAgeDays !== 'number') u.passwordMaxAgeDays = 30;
-            if (!u.passwordLastChangedAt) u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
+            if (typeof u.mustChangePassword !== 'boolean') {
+              u.mustChangePassword = false;
+              migrated = true;
+            }
+            if (typeof u.passwordMaxAgeDays !== 'number') {
+              u.passwordMaxAgeDays = 30;
+              migrated = true;
+            }
+            if (!u.passwordLastChangedAt) {
+              u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
+              migrated = true;
+            }
           }
           for (const su of parsed.sambaUsers ?? []) {
-            if (typeof su.mustChangePassword !== 'boolean') su.mustChangePassword = false;
-            if (typeof su.passwordMaxAgeDays !== 'number') su.passwordMaxAgeDays = 30;
+            if (typeof su.mustChangePassword !== 'boolean') {
+              su.mustChangePassword = false;
+              migrated = true;
+            }
+            if (typeof su.passwordMaxAgeDays !== 'number') {
+              su.passwordMaxAgeDays = 30;
+              migrated = true;
+            }
+          }
+          if (migrated) {
+            this.persist(parsed);
           }
           return parsed;
         }

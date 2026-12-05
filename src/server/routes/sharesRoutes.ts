@@ -35,6 +35,37 @@ sharesRouter.get('/', requirePermission('shares:read'), (_req, res) => {
   });
 });
 
+sharesRouter.get('/options', requirePermission('shares:read'), (_req, res) => {
+  const state = stateStore.get();
+  const rootPath = resolveConfinedPath();
+  let folders: string[] = [];
+  try {
+    if (fs.existsSync(rootPath)) {
+      folders = fs
+        .readdirSync(rootPath, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }
+  } catch {
+    folders = [];
+  }
+
+  res.json({
+    shareRootPath: rootPath,
+    folders,
+    users: state.sambaUsers.map((u) => ({
+      username: u.username,
+      fullName: u.fullName,
+      enabled: u.enabled,
+    })),
+    groups: state.sambaGroups.map((g) => ({
+      name: g.name,
+      description: g.description,
+    })),
+  });
+});
+
 sharesRouter.get('/smb-conf', requirePermission('shares:read'), (_req, res) => {
   res.json({ content: getCurrentSmbConfPreview() });
 });

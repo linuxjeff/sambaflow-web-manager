@@ -15,12 +15,19 @@ export type PermissionKey =
   | 'logs:read'
   | 'service:control'
   | 'rbac:manage'
-  | 'config:export';
+  | 'config:export'
+  | 'files:access';
 
 export interface PermissionMeta {
   key: PermissionKey;
   label: string;
-  category: 'Compartilhamentos' | 'Diretórios' | 'Usuários Samba' | 'Logs e Serviço' | 'Administração';
+  category:
+    | 'Compartilhamentos'
+    | 'Diretórios'
+    | 'Arquivos Web'
+    | 'Usuários Samba'
+    | 'Logs e Serviço'
+    | 'Administração';
   description: string;
 }
 
@@ -96,6 +103,12 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     label: 'Exportar configurações e pacotes',
     category: 'Administração',
     description: 'Baixar smb.conf, revisar manifesto Debian (.deb) e configuração systemd.',
+  },
+  {
+    key: 'files:access',
+    label: 'Acessar arquivos via Web (baixar e enviar)',
+    category: 'Arquivos Web',
+    description: 'Navegar nos compartilhamentos autorizados pelo navegador para baixar e enviar arquivos.',
   },
 ];
 
@@ -209,6 +222,24 @@ export interface DirectoryEntry {
   group: string;
   modifiedAt: string;
   linkedShares: string[];
+}
+
+export type WebShareAccessLevel = 'none' | 'read' | 'write';
+
+export interface WebShareSummary {
+  id: string;
+  name: string;
+  comment: string;
+  readOnly: boolean;
+  access: 'read' | 'write';
+}
+
+export interface WebFileEntry {
+  name: string;
+  relativePath: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  modifiedAt: string;
 }
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'audit';

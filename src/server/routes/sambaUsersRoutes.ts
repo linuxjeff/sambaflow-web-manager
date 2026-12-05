@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
 import {
   DEFAULT_PASSWORD_MAX_AGE_DAYS,
+  hashPassword,
   sanitizePasswordMaxAgeDays,
   validatePasswordStrength,
 } from '../auth/password.ts';
+import { type AuthedRequest, requireAuth, requirePermission, revokeSessionsForUser } from '../auth/session.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import { sanitizePrincipalList, writeSmbConf } from '../samba/smbConfParser.ts';
@@ -16,12 +17,64 @@ sambaUsersRouter.use(requireAuth);
 
 const UNIX_NAME_RE = /^[a-z_][a-z0-9._-]{1,31}$/;
 
+type SimpleShareLevel = 'none' | 'read' | 'write';
+
+function applyUserShareAccess(
+  shares: ReturnType<typeof stateStore.get>['shares'],
+  username: string,
+  shareAccess: unknown
+): boolean {
+  if (!shareAccess || typeof shareAccess !== 'object') return false;
+  const entries = Object.entries(shareAccess as Record<string, unknown>);
+  if (entries.length === 0) return false;
+
+  let changed = false;
+  for (const [shareId, rawLevel] of entries) {
+    if (rawLevel !== 'none' && rawLevel !== 'read' && rawLevel !== 'write') continue;
+    const level: SimpleShareLevel = rawLevel;
+    const share = shares.find((s) => s.id === shareId);
+    if (!share) continue;
+
+    const valid = new Set(share.validUsers);
+    const write = new Set(share.writeList);
+    const read = new Set(share.readList);
+    const admin = new Set(share.adminUsers);
+
+    valid.delete(username);
+    write.delete(username);
+    read.delete(username);
+    admin.delete(username);
+
+    if (level === 'read') {
+      valid.add(username);
+      read.add(username);
+    } else if (level === 'write') {
+      valid.add(username);
+      write.add(username);
+    }
+
+    share.validUsers = Array.from(valid);
+    share.writeList = Array.from(write);
+    share.readList = Array.from(read);
+    share.adminUsers = Array.from(admin);
+    share.updatedAt = new Date().toISOString();
+    changed = true;
+  }
+
+  return changed;
+}
+
 sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
   const state = stateStore.get();
+  const webAccessUsernames = state.panelUsers
+    .filter((u) => u.active)
+    .map((u) => u.username);
+
   res.json({
     users: state.sambaUsers,
     groups: state.sambaGroups,
     shares: state.shares,
+    webAccessUsernames,
   });
 });
 
@@ -30,6 +83,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
   const fullName = String(req.body?.fullName || '').trim();
   const primaryGroup = String(req.body?.primaryGroup || 'colaboradores').trim().toLowerCase();
   const password = String(req.body?.password || '');
+  const enableWebAccess = req.body?.enableWebAccess !== false;
   const requestedGroups: string[] = Array.isArray(req.body?.groups)
     ? req.body.groups.map((g: unknown) => String(g).trim().toLowerCase())
     : [primaryGroup];
@@ -41,12 +95,12 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     return;
   }
   if (!fullName) {
-    res.status(400).json({ error: 'Informe o nome completo do usuário Samba.' });
+    res.status(400).json({ error: 'Informe o nome completo do usuário.' });
     return;
   }
   const pwdErr = validatePasswordStrength(password, username);
   if (pwdErr) {
-    res.status(400).json({ error: `Senha SMB: ${pwdErr}` });
+    res.status(400).json({ error: `Senha: ${pwdErr}` });
     return;
   }
 
@@ -65,7 +119,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
 
   const state = stateStore.get();
   if (state.sambaUsers.some((u) => u.username === username)) {
-    res.status(409).json({ error: `Usuário Samba "${username}" já está cadastrado.` });
+    res.status(409).json({ error: `Usuário "${username}" já está cadastrado.` });
     return;
   }
 
@@ -91,6 +145,9 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     passwordMaxAgeDays,
   };
 
+  let smbConfChanged = false;
+  let webAccountLinked = false;
+
   stateStore.update((draft) => {
     draft.sambaUsers.push(created);
     for (const grp of draft.sambaGroups) {
@@ -98,17 +155,45 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
         grp.members.push(username);
       }
     }
+
+    if (applyUserShareAccess(draft.shares, username, req.body?.shareAccess)) {
+      smbConfChanged = true;
+    }
+
+    if (enableWebAccess && !draft.panelUsers.some((u) => u.username === username)) {
+      draft.panelUsers.push({
+        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+        username,
+        fullName,
+        email: `${username}@sambaguard.local`,
+        passwordHash: hashPassword(password),
+        profileId: 'profile-web-files',
+        groupIds: [],
+        active: true,
+        mustChangePassword,
+        passwordMaxAgeDays,
+        passwordLastChangedAt: now,
+        createdAt: now,
+        lastLoginAt: null,
+      });
+      webAccountLinked = true;
+    }
   });
+
+  if (smbConfChanged) {
+    const next = stateStore.get();
+    writeSmbConf(next.globalConfig, next.shares);
+  }
 
   logEngine.record({
     source: 'audit',
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.created',
-    message: `Conta Samba "${username}" (UID ${nextUid}) provisionada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
+    message: `Usuário "${username}" (UID ${nextUid}) criado${webAccountLinked ? ' com acesso Web habilitado' : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
-  res.status(201).json({ user: created });
+  res.status(201).json({ user: created, webAccountLinked });
 });
 
 sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: AuthedRequest, res) => {
@@ -123,6 +208,8 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
   const fullName = String(req.body?.fullName ?? existing.fullName).trim();
   const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled;
   const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  const enableWebAccess =
+    typeof req.body?.enableWebAccess === 'boolean' ? req.body.enableWebAccess : undefined;
   const validGroupNames = new Set(state.sambaGroups.map((g) => g.name));
   const groups: string[] = Array.isArray(req.body?.groups)
     ? Array.from(
@@ -153,13 +240,26 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
   if (newPassword.length > 0) {
     const pwdErr = validatePasswordStrength(newPassword, existing.username);
     if (pwdErr) {
-      res.status(400).json({ error: `Senha SMB: ${pwdErr}` });
+      res.status(400).json({ error: `Senha: ${pwdErr}` });
       return;
     }
     if (typeof req.body?.mustChangePassword !== 'boolean') {
       mustChangePassword = true;
     }
   }
+
+  // If enabling web access for the first time on an existing user without a panel account, require a password
+  const existingPanelUser = state.panelUsers.find((u) => u.username === existing.username);
+  if (enableWebAccess === true && !existingPanelUser && newPassword.length === 0) {
+    res.status(400).json({
+      error: 'Informe uma senha forte para ativar o acesso Web desta conta pela primeira vez.',
+    });
+    return;
+  }
+
+  let smbConfChanged = false;
+  let revokedPanelUserId: string | null = null;
+  const now = new Date().toISOString();
 
   stateStore.update((draft) => {
     const target = draft.sambaUsers.find((u) => u.id === id);
@@ -173,7 +273,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
       target.primaryGroup = groups[0];
     }
     if (newPassword.length > 0) {
-      target.passwordLastSet = new Date().toISOString();
+      target.passwordLastSet = now;
     }
 
     for (const grp of draft.sambaGroups) {
@@ -184,14 +284,64 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
         grp.members = grp.members.filter((m) => m !== target.username);
       }
     }
+
+    if (applyUserShareAccess(draft.shares, target.username, req.body?.shareAccess)) {
+      smbConfChanged = true;
+    }
+
+    // Sync linked Web Files portal user (never downgrade non-web-files admin/operator accounts)
+    const linkedPanel = draft.panelUsers.find((u) => u.username === target.username);
+    if (linkedPanel && linkedPanel.profileId === 'profile-web-files') {
+      linkedPanel.fullName = target.fullName;
+      linkedPanel.passwordMaxAgeDays = passwordMaxAgeDays;
+      linkedPanel.mustChangePassword = mustChangePassword;
+      if (enableWebAccess !== undefined) {
+        linkedPanel.active = enabled && enableWebAccess;
+      } else {
+        linkedPanel.active = enabled && linkedPanel.active;
+      }
+      if (newPassword.length > 0) {
+        linkedPanel.passwordHash = hashPassword(newPassword);
+        linkedPanel.passwordLastChangedAt = now;
+        revokedPanelUserId = linkedPanel.id;
+      }
+      if (!linkedPanel.active) {
+        revokedPanelUserId = linkedPanel.id;
+      }
+    } else if (!linkedPanel && enableWebAccess === true && newPassword.length > 0) {
+      draft.panelUsers.push({
+        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+        username: target.username,
+        fullName: target.fullName,
+        email: `${target.username}@sambaguard.local`,
+        passwordHash: hashPassword(newPassword),
+        profileId: 'profile-web-files',
+        groupIds: [],
+        active: enabled,
+        mustChangePassword,
+        passwordMaxAgeDays,
+        passwordLastChangedAt: now,
+        createdAt: now,
+        lastLoginAt: null,
+      });
+    }
   });
+
+  if (revokedPanelUserId) {
+    revokeSessionsForUser(revokedPanelUserId);
+  }
+
+  if (smbConfChanged) {
+    const next = stateStore.get();
+    writeSmbConf(next.globalConfig, next.shares);
+  }
 
   logEngine.record({
     source: 'audit',
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.updated',
-    message: `Conta Samba "${existing.username}" atualizada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
+    message: `Conta "${existing.username}" atualizada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.json({ user: stateStore.get().sambaUsers.find((u) => u.id === id) });
@@ -206,6 +356,7 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
     return;
   }
 
+  let removedWebUserId: string | null = null;
   stateStore.update((draft) => {
     draft.sambaUsers = draft.sambaUsers.filter((u) => u.id !== id);
     for (const grp of draft.sambaGroups) {
@@ -217,7 +368,18 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
       share.readList = share.readList.filter((u) => u !== existing.username);
       share.adminUsers = share.adminUsers.filter((u) => u !== existing.username);
     }
+    const linkedWebUser = draft.panelUsers.find(
+      (u) => u.username === existing.username && u.profileId === 'profile-web-files'
+    );
+    if (linkedWebUser) {
+      removedWebUserId = linkedWebUser.id;
+      draft.panelUsers = draft.panelUsers.filter((u) => u.id !== linkedWebUser.id);
+    }
   });
+
+  if (removedWebUserId) {
+    revokeSessionsForUser(removedWebUserId);
+  }
 
   const next = stateStore.get();
   writeSmbConf(next.globalConfig, next.shares);

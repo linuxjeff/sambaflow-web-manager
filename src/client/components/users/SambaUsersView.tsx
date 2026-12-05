@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Plus,
   Trash2,
   UserPlus,
@@ -17,6 +19,7 @@ import {
 } from '../auth/PasswordStrengthChecklist';
 
 type AccessLevel = 'none' | 'read' | 'write' | 'admin';
+type SimpleShareAccess = 'none' | 'read' | 'write';
 
 const PASSWORD_AGE_PRESETS = [
   { label: '15d', days: 15 },
@@ -26,6 +29,18 @@ const PASSWORD_AGE_PRESETS = [
   { label: '180d', days: 180 },
   { label: 'Sem expiração', days: 0 },
 ];
+
+function suggestUsername(fullName: string): string {
+  return fullName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s._-]/g, '')
+    .replace(/\s+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 28);
+}
 
 function computeSambaPasswordStatus(u: SambaUserAccount): {
   ageLabel: string;
@@ -87,20 +102,45 @@ function resolvePrincipalLevel(share: SambaShare, principal: string): AccessLeve
   return 'none';
 }
 
+function resolveDirectUserShareLevel(share: SambaShare, username: string): SimpleShareAccess {
+  if (share.adminUsers.includes(username) || share.writeList.includes(username)) return 'write';
+  if (share.readList.includes(username)) return 'read';
+  if (share.validUsers.includes(username)) return share.readOnly ? 'read' : 'write';
+  return 'none';
+}
+
+function getUserAccessibleShareNames(user: SambaUserAccount, shares: SambaShare[]): string[] {
+  const principals = new Set([user.username, ...user.groups.map((g) => `@${g}`)]);
+  return shares
+    .filter((s) => {
+      if (!s.enabled) return false;
+      if (s.guestOk || s.validUsers.length === 0) return true;
+      return (
+        s.validUsers.some((p) => principals.has(p)) ||
+        s.writeList.some((p) => principals.has(p)) ||
+        s.readList.some((p) => principals.has(p)) ||
+        s.adminUsers.some((p) => principals.has(p))
+      );
+    })
+    .map((s) => s.name);
+}
+
 export function SambaUsersView() {
   const { token, hasPermission } = useAuth();
   const [tab, setTab] = useState<'users' | 'groups' | 'matrix'>('users');
   const [users, setUsers] = useState<SambaUserAccount[]>([]);
   const [groups, setGroups] = useState<SambaGroup[]>([]);
   const [shares, setShares] = useState<SambaShare[]>([]);
+  const [webAccessUsernames, setWebAccessUsernames] = useState<string[]>([]);
   const [selectedShareId, setSelectedShareId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Create user modal
+  // Simplified Create/Edit user modal
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<SambaUserAccount | null>(null);
+  const [usernameTouched, setUsernameTouched] = useState(false);
   const [uUsername, setUUsername] = useState('');
   const [uFullName, setUFullName] = useState('');
   const [uPassword, setUPassword] = useState('');
@@ -108,6 +148,9 @@ export function SambaUsersView() {
   const [uEnabled, setUEnabled] = useState(true);
   const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
   const [uMustChangePassword, setUMustChangePassword] = useState(true);
+  const [uEnableWebAccess, setUEnableWebAccess] = useState(true);
+  const [uShareAccess, setUShareAccess] = useState<Record<string, SimpleShareAccess>>({});
+  const [showAdvancedUser, setShowAdvancedUser] = useState(false);
 
   // Create group modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -125,10 +168,12 @@ export function SambaUsersView() {
         users: SambaUserAccount[];
         groups: SambaGroup[];
         shares: SambaShare[];
+        webAccessUsernames?: string[];
       }>('/api/samba', { token });
       setUsers(res.users);
       setGroups(res.groups);
       setShares(res.shares);
+      setWebAccessUsernames(res.webAccessUsernames ?? []);
       setSelectedShareId((prev) => prev || res.shares[0]?.id || '');
     } catch (err) {
       setNotice({
@@ -146,6 +191,7 @@ export function SambaUsersView() {
 
   const openCreateUser = () => {
     setEditingUser(null);
+    setUsernameTouched(false);
     setUUsername('');
     setUFullName('');
     setUPassword('');
@@ -153,11 +199,19 @@ export function SambaUsersView() {
     setUEnabled(true);
     setUPasswordMaxAgeDays(30);
     setUMustChangePassword(true);
+    setUEnableWebAccess(true);
+    const initialAccess: Record<string, SimpleShareAccess> = {};
+    for (const s of shares) {
+      initialAccess[s.id] = 'none';
+    }
+    setUShareAccess(initialAccess);
+    setShowAdvancedUser(false);
     setUserModalOpen(true);
   };
 
   const openEditUser = (u: SambaUserAccount) => {
     setEditingUser(u);
+    setUsernameTouched(true);
     setUUsername(u.username);
     setUFullName(u.fullName);
     setUPassword('');
@@ -165,6 +219,13 @@ export function SambaUsersView() {
     setUEnabled(u.enabled);
     setUPasswordMaxAgeDays(u.passwordMaxAgeDays ?? 30);
     setUMustChangePassword(u.mustChangePassword ?? false);
+    setUEnableWebAccess(webAccessUsernames.includes(u.username));
+    const currentAccess: Record<string, SimpleShareAccess> = {};
+    for (const s of shares) {
+      currentAccess[s.id] = resolveDirectUserShareLevel(s, u.username);
+    }
+    setUShareAccess(currentAccess);
+    setShowAdvancedUser(false);
     setUserModalOpen(true);
   };
 
@@ -175,7 +236,7 @@ export function SambaUsersView() {
     if ((!editingUser || uPassword.length > 0) && !isStrongPassword(uPassword, targetUsername)) {
       setNotice({
         kind: 'err',
-        text: 'A senha SMB precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
+        text: 'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
       });
       return;
     }
@@ -194,9 +255,11 @@ export function SambaUsersView() {
             password: uPassword || undefined,
             passwordMaxAgeDays: uPasswordMaxAgeDays,
             mustChangePassword: uMustChangePassword,
+            enableWebAccess: uEnableWebAccess,
+            shareAccess: uShareAccess,
           },
         });
-        setNotice({ kind: 'ok', text: `Conta Samba "${editingUser.username}" atualizada.` });
+        setNotice({ kind: 'ok', text: `Usuário "${editingUser.username}" atualizado.` });
       } else {
         await apiRequest('/api/samba/users', {
           method: 'POST',
@@ -209,13 +272,15 @@ export function SambaUsersView() {
             groups: uGroups,
             passwordMaxAgeDays: uPasswordMaxAgeDays,
             mustChangePassword: uMustChangePassword,
+            enableWebAccess: uEnableWebAccess,
+            shareAccess: uShareAccess,
           },
         });
         setNotice({
           kind: 'ok',
-          text: `Conta Samba "${uUsername}" criada (${
-            uPasswordMaxAgeDays === 0 ? 'sem expiração' : `vida útil de ${uPasswordMaxAgeDays} dias`
-          }).`,
+          text: `Usuário "${uUsername}" criado${
+            uEnableWebAccess ? ' com acesso via Web e SMB' : ' (somente SMB)'
+          }.`,
         });
       }
       setUserModalOpen(false);
@@ -223,7 +288,7 @@ export function SambaUsersView() {
     } catch (err) {
       setNotice({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao salvar usuário Samba.',
+        text: err instanceof Error ? err.message : 'Erro ao salvar usuário.',
       });
     } finally {
       setSaving(false);
@@ -235,7 +300,7 @@ export function SambaUsersView() {
     setNotice(null);
     try {
       await apiRequest(`/api/samba/users/${u.id}`, { method: 'DELETE', token });
-      setNotice({ kind: 'ok', text: `Usuário Samba "${u.username}" removido.` });
+      setNotice({ kind: 'ok', text: `Usuário "${u.username}" removido.` });
       await loadAll();
     } catch (err) {
       setNotice({
@@ -259,7 +324,7 @@ export function SambaUsersView() {
       setGroupModalOpen(false);
       setGName('');
       setGDescription('');
-      setNotice({ kind: 'ok', text: `Grupo POSIX "@${gName}" criado.` });
+      setNotice({ kind: 'ok', text: `Grupo "@${gName}" criado.` });
       await loadAll();
     } catch (err) {
       setNotice({
@@ -317,7 +382,7 @@ export function SambaUsersView() {
       setShares((prev) => prev.map((s) => (s.id === res.share.id ? res.share : s)));
       setNotice({
         kind: 'ok',
-        text: `Permissão de "${principal}" em [${selectedShare.name}] atualizada em smb.conf.`,
+        text: `Permissão de "${principal}" em [${selectedShare.name}] atualizada.`,
       });
     } catch (err) {
       setNotice({
@@ -356,9 +421,9 @@ export function SambaUsersView() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 p-1">
           {[
-            { id: 'users' as const, label: `Usuários Samba (${users.length})` },
-            { id: 'groups' as const, label: `Grupos POSIX (${groups.length})` },
-            { id: 'matrix' as const, label: 'Matriz de Permissões SMB' },
+            { id: 'users' as const, label: `Usuários (${users.length})` },
+            { id: 'groups' as const, label: `Grupos (${groups.length})` },
+            { id: 'matrix' as const, label: 'Matriz Avançada' },
           ].map((item) => (
             <button
               key={item.id}
@@ -383,7 +448,7 @@ export function SambaUsersView() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
             >
               <Users className="h-3.5 w-3.5" />
-              Novo grupo POSIX
+              Novo grupo
             </button>
           )}
           {canWriteUsers && tab !== 'groups' && (
@@ -393,7 +458,7 @@ export function SambaUsersView() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
             >
               <UserPlus className="h-3.5 w-3.5" />
-              Novo usuário Samba
+              Novo usuário
             </button>
           )}
         </div>
@@ -405,10 +470,10 @@ export function SambaUsersView() {
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
                 <th className="px-5 py-3">Usuário</th>
-                <th className="px-4 py-3 text-right">UID</th>
-                <th className="px-4 py-3">Grupos POSIX</th>
+                <th className="px-4 py-3">Pastas liberadas</th>
+                <th className="px-4 py-3">Acesso</th>
                 <th className="px-4 py-3">Política de Senha</th>
-                <th className="px-4 py-3">Status SMB</th>
+                <th className="px-4 py-3">Status</th>
                 <th className="px-5 py-3 text-right">Ações</th>
               </tr>
             </thead>
@@ -416,25 +481,42 @@ export function SambaUsersView() {
               {loading ? (
                 <tr>
                   <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
-                    Carregando base pdbedit...
+                    Carregando usuários...
                   </td>
                 </tr>
               ) : (
                 users.map((u) => {
                   const pwdStatus = computeSambaPasswordStatus(u);
+                  const hasWeb = webAccessUsernames.includes(u.username);
+                  const shareNames = getUserAccessibleShareNames(u, shares);
                   return (
                     <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                       <td className="px-5 py-3.5">
                         <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
                           {u.username}
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">{u.fullName}</div>
-                      </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-                        {u.unixUid}
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          {u.fullName}
+                          {u.groups.length > 0 && (
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-400">
+                              · {u.groups.map((g) => `@${g}`).join(', ')}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
-                        {u.groups.map((g) => `@${g}`).join(' · ')}
+                        {shareNames.length > 0 ? shareNames.join(' · ') : 'Nenhuma pasta'}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs whitespace-nowrap">
+                        <span
+                          className={
+                            hasWeb
+                              ? 'text-sky-700 dark:text-sky-400 font-medium'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }
+                        >
+                          {hasWeb ? 'Web + Rede SMB' : 'Somente SMB'}
+                        </span>
                       </td>
                       <td className="px-4 py-3.5 text-xs whitespace-nowrap tabular-nums">
                         <span className="font-mono text-slate-700 dark:text-slate-300">
@@ -453,7 +535,7 @@ export function SambaUsersView() {
                               : 'text-amber-700 dark:text-amber-400'
                           }
                         >
-                          {u.enabled ? 'Habilitado' : 'Bloqueado'}
+                          {u.enabled ? 'Ativo' : 'Bloqueado'}
                         </span>
                       </td>
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
@@ -464,7 +546,7 @@ export function SambaUsersView() {
                               onClick={() => openEditUser(u)}
                               className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                             >
-                              Editar / Senha
+                              Editar
                             </button>
                             <button
                               type="button"
@@ -529,7 +611,7 @@ export function SambaUsersView() {
                 Matriz de acesso por compartilhamento
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Define valid users, read list, write list e admin users diretamente no smb.conf
+                Ajuste rápido de permissões em lote para uma pasta específica
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -559,9 +641,9 @@ export function SambaUsersView() {
               <table className="w-full text-left text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                    <th className="px-5 py-3">Entidade Samba</th>
+                    <th className="px-5 py-3">Entidade</th>
                     <th className="px-4 py-3">Tipo</th>
-                    <th className="px-5 py-3 text-right">Nível de Acesso em [{selectedShare.name}]</th>
+                    <th className="px-5 py-3 text-right">Nível em [{selectedShare.name}]</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -569,12 +651,12 @@ export function SambaUsersView() {
                     ...groups.map((g) => ({
                       principal: `@${g.name}`,
                       label: g.description,
-                      kind: 'Grupo POSIX',
+                      kind: 'Grupo',
                     })),
                     ...users.map((u) => ({
                       principal: u.username,
                       label: u.fullName,
-                      kind: 'Usuário Samba',
+                      kind: 'Usuário',
                     })),
                   ].map((row) => {
                     const current = resolvePrincipalLevel(selectedShare, row.principal);
@@ -630,61 +712,79 @@ export function SambaUsersView() {
         </section>
       )}
 
-      {/* User Create/Edit Modal */}
+      {/* Simplified User Create / Edit Modal */}
       {userModalOpen && (
         <div
           role="dialog"
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
         >
-          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
+          <div className="w-full max-w-xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                {editingUser ? `Editar conta ${editingUser.username}` : 'Provisionar usuário Samba'}
-              </h3>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  {editingUser ? `Editar usuário ${editingUser.username}` : 'Novo usuário de compartilhamento'}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Crie o login, defina a senha e marque as pastas liberadas em uma única tela.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setUserModalOpen(false)}
-                className="text-slate-400"
+                className="text-slate-400 hover:text-slate-600"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <form onSubmit={handleSaveUser} className="p-6 space-y-4">
-              {!editingUser && (
+
+            <form onSubmit={handleSaveUser} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+              {/* Step 1: Identity & Password */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Username Linux/SMB
+                    Nome completo
                   </label>
                   <input
                     type="text"
                     required
-                    value={uUsername}
-                    onChange={(e) => setUUsername(e.target.value)}
-                    placeholder="ex.: maria.oliveira"
-                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
+                    value={uFullName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setUFullName(val);
+                      if (!editingUser && !usernameTouched) {
+                        setUUsername(suggestUsername(val));
+                      }
+                    }}
+                    placeholder="ex.: Maria Oliveira"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                   />
                 </div>
-              )}
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Nome completo
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={uFullName}
-                  onChange={(e) => setUFullName(e.target.value)}
-                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                />
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Usuário (login)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    disabled={Boolean(editingUser)}
+                    value={uUsername}
+                    onChange={(e) => {
+                      setUsernameTouched(true);
+                      setUUsername(e.target.value);
+                    }}
+                    placeholder="ex.: maria.oliveira"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono disabled:opacity-60"
+                  />
+                </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   {editingUser
-                    ? 'Nova senha SMB forte (deixe vazio para manter)'
-                    : 'Senha SMB forte (mín. 8 caracteres)'}
+                    ? 'Redefinir senha (deixe vazio para manter a atual)'
+                    : 'Senha inicial forte (mín. 8 caracteres)'}
                 </label>
                 <input
                   type="password"
@@ -698,6 +798,7 @@ export function SambaUsersView() {
                     }
                     setUPassword(next);
                   }}
+                  placeholder={editingUser ? 'Opcional' : 'Digite uma senha forte'}
                   className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
                 {(!editingUser || uPassword.length > 0) && (
@@ -708,100 +809,202 @@ export function SambaUsersView() {
                 )}
               </div>
 
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="samba-password-max-age"
-                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
-                  >
-                    Vida útil da senha (dias)
-                  </label>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Padrão: 30 dias · 0 = sem expiração
+              {/* Step 2: Direct Share Access Selector */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Pastas que este usuário pode acessar
+                </div>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800/80 max-h-48 overflow-y-auto">
+                  {shares.length === 0 ? (
+                    <div className="p-4 text-xs text-slate-500 text-center">
+                      Nenhum compartilhamento criado ainda.
+                    </div>
+                  ) : (
+                    shares.map((s) => {
+                      const current = uShareAccess[s.id] ?? 'none';
+                      return (
+                        <div
+                          key={s.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              [{s.name}]
+                            </div>
+                            {s.comment && (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {s.comment}
+                              </div>
+                            )}
+                          </div>
+                          <div className="inline-flex items-center gap-0.5 rounded-md bg-slate-100 dark:bg-slate-800 p-0.5 shrink-0">
+                            {(
+                              [
+                                ['none', 'Sem acesso'],
+                                ['read', 'Leitura'],
+                                ['write', 'Leitura/Escrita'],
+                              ] as const
+                            ).map(([lvl, label]) => (
+                              <button
+                                key={lvl}
+                                type="button"
+                                onClick={() =>
+                                  setUShareAccess((prev) => ({ ...prev, [s.id]: lvl }))
+                                }
+                                className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                                  current === lvl
+                                    ? lvl === 'none'
+                                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white'
+                                      : 'bg-sky-700 text-white'
+                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Step 3: Web Access Toggle */}
+              <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={uEnableWebAccess}
+                  onChange={(e) => setUEnableWebAccess(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-700"
+                />
+                <span className="text-xs">
+                  <span className="font-semibold text-slate-900 dark:text-white block">
+                    Permitir acesso pelo navegador (Arquivos Web)
                   </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    id="samba-password-max-age"
-                    type="number"
-                    min={0}
-                    max={3650}
-                    value={uPasswordMaxAgeDays}
-                    onChange={(e) => {
-                      const val = Number.parseInt(e.target.value, 10);
-                      setUPasswordMaxAgeDays(Number.isNaN(val) ? 0 : Math.max(0, Math.min(3650, val)));
-                    }}
-                    className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-mono tabular-nums"
-                  />
-                  <div className="flex flex-wrap gap-1.5">
-                    {PASSWORD_AGE_PRESETS.map((preset) => (
-                      <button
-                        key={preset.days}
-                        type="button"
-                        onClick={() => setUPasswordMaxAgeDays(preset.days)}
-                        className={`rounded border px-2 py-1 text-xs font-medium transition-colors ${
-                          uPasswordMaxAgeDays === preset.days
-                            ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
-                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
+                  <span className="text-slate-500 dark:text-slate-400">
+                    O usuário poderá fazer login neste painel para baixar e enviar arquivos apenas
+                    nas pastas liberadas acima.
+                  </span>
+                </span>
+              </label>
+
+              {/* Collapsible Advanced Options: Password Policy & POSIX Groups */}
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedUser((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                >
+                  {showAdvancedUser ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                  Opções avançadas (validade da senha: {uPasswordMaxAgeDays === 0 ? 'sem expiração' : `${uPasswordMaxAgeDays} dias`}, grupos POSIX)
+                </button>
+
+                {showAdvancedUser && (
+                  <div className="mt-4 space-y-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-4">
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="samba-password-max-age"
+                          className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                        >
+                          Vida útil da senha (dias)
+                        </label>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Padrão: 30 dias · 0 = sem expiração
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          id="samba-password-max-age"
+                          type="number"
+                          min={0}
+                          max={3650}
+                          value={uPasswordMaxAgeDays}
+                          onChange={(e) => {
+                            const val = Number.parseInt(e.target.value, 10);
+                            setUPasswordMaxAgeDays(
+                              Number.isNaN(val) ? 0 : Math.max(0, Math.min(3650, val))
+                            );
+                          }}
+                          className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-mono tabular-nums"
+                        />
+                        <div className="flex flex-wrap gap-1.5">
+                          {PASSWORD_AGE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.days}
+                              type="button"
+                              onClick={() => setUPasswordMaxAgeDays(preset.days)}
+                              className={`rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                                uPasswordMaxAgeDays === preset.days
+                                  ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={uMustChangePassword}
+                          onChange={(e) => setUMustChangePassword(e.target.checked)}
+                          className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                        />
+                        Exigir troca da senha no primeiro/próximo acesso
+                      </label>
+                    </div>
+
+                    <div>
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+                        Grupos POSIX associados
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {groups.map((g) => (
+                          <label
+                            key={g.id}
+                            className="inline-flex items-center gap-2 text-xs font-mono text-slate-700 dark:text-slate-300 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={uGroups.includes(g.name)}
+                              onChange={() =>
+                                setUGroups((prev) =>
+                                  prev.includes(g.name)
+                                    ? prev.filter((item) => item !== g.name)
+                                    : [...prev, g.name]
+                                )
+                              }
+                              className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                            />
+                            @{g.name}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    {editingUser && (
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={uEnabled}
+                          onChange={(e) => setUEnabled(e.target.checked)}
+                          className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                        />
+                        Conta habilitada (desmarcar bloqueia acesso Web e SMB)
+                      </label>
+                    )}
                   </div>
-                </div>
-                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    checked={uMustChangePassword}
-                    onChange={(e) => setUMustChangePassword(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-sky-700"
-                  />
-                  Exigir troca da senha no primeiro/próximo acesso (pdbedit / chage -d 0)
-                </label>
+                )}
               </div>
 
-              <div>
-                <div className="text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                  Grupos POSIX associados
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {groups.map((g) => (
-                    <label
-                      key={g.id}
-                      className="inline-flex items-center gap-2 text-xs font-mono text-slate-700 dark:text-slate-300 cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={uGroups.includes(g.name)}
-                        onChange={() =>
-                          setUGroups((prev) =>
-                            prev.includes(g.name)
-                              ? prev.filter((item) => item !== g.name)
-                              : [...prev, g.name]
-                          )
-                        }
-                        className="h-4 w-4 rounded border-slate-300 text-sky-700"
-                      />
-                      @{g.name}
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              {editingUser && (
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={uEnabled}
-                    onChange={(e) => setUEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-sky-700"
-                  />
-                  Conta Samba habilitada (smbpasswd -e)
-                </label>
-              )}
-
-              <div className="flex justify-end gap-2.5 pt-2">
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setUserModalOpen(false)}
@@ -814,7 +1017,7 @@ export function SambaUsersView() {
                   disabled={saving}
                   className="rounded-lg bg-sky-700 hover:bg-sky-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
                 >
-                  Salvar conta
+                  {saving ? 'Salvando...' : editingUser ? 'Salvar alterações' : 'Criar usuário'}
                 </button>
               </div>
             </form>
@@ -832,7 +1035,7 @@ export function SambaUsersView() {
           <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Novo grupo POSIX / Samba
+                Novo grupo de acesso
               </h3>
               <button
                 type="button"

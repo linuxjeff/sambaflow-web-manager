@@ -6,6 +6,7 @@ import { apiRequest } from '../../services/api';
 
 export type NavSection =
   | 'overview'
+  | 'files'
   | 'shares'
   | 'directories'
   | 'samba-users'

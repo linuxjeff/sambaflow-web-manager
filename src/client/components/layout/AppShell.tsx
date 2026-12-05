@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  FolderDown,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -30,10 +31,17 @@ interface NavItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   requiredPermission?: PermissionKey;
+  adminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
+  { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard, adminOnly: true },
+  {
+    id: 'files',
+    label: 'Arquivos Web',
+    icon: FolderDown,
+    requiredPermission: 'files:access',
+  },
   { id: 'shares', label: 'Compartilhamentos', icon: HardDrive, requiredPermission: 'shares:read' },
   {
     id: 'directories',
@@ -44,11 +52,12 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'samba-users', label: 'Usuários e Permissões', icon: Users, requiredPermission: 'users:read' },
   { id: 'logs', label: 'Logs em Tempo Real', icon: Activity, requiredPermission: 'logs:read' },
   { id: 'rbac', label: 'Acesso e Perfis RBAC', icon: Shield, requiredPermission: 'rbac:manage' },
-  { id: 'packaging', label: 'Pacote .deb e Linux', icon: Package },
+  { id: 'packaging', label: 'Pacote .deb e Linux', icon: Package, adminOnly: true },
 ];
 
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: 'Visão Geral do Servidor',
+  files: 'Arquivos Compartilhados (Web)',
   shares: 'Compartilhamentos Samba',
   directories: 'Diretórios e Permissões POSIX',
   'samba-users': 'Usuários Samba e Matriz de Acesso',
@@ -79,9 +88,17 @@ export function AppShell({
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdFeedback, setPwdFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const visibleItems = NAV_ITEMS.filter(
-    (item) => !item.requiredPermission || hasPermission(item.requiredPermission)
-  );
+  const isOperatorOrAdmin =
+    hasPermission('shares:read') ||
+    hasPermission('users:read') ||
+    hasPermission('logs:read') ||
+    hasPermission('rbac:manage') ||
+    hasPermission('directories:browse');
+
+  const visibleItems = NAV_ITEMS.filter((item) => {
+    if (item.adminOnly && !isOperatorOrAdmin) return false;
+    return !item.requiredPermission || hasPermission(item.requiredPermission);
+  });
 
   const openPasswordModal = () => {
     setCurPassword('');

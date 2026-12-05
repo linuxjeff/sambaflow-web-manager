@@ -68,6 +68,52 @@ export async function apiDownloadText(
   URL.revokeObjectURL(url);
 }
 
+export function apiUploadFile<T>(
+  url: string,
+  token: string,
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(xhr.responseText);
+      } catch {
+        // Non-JSON response
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed as T);
+      } else {
+        const msg =
+          parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+            ? (parsed as { error: string }).error
+            : `Falha no envio do arquivo (HTTP ${xhr.status})`;
+        reject(new ApiError(msg, xhr.status));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new ApiError('Erro de conexão ao enviar arquivo.', 0));
+    };
+
+    xhr.send(file);
+  });
+}
+
 export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'denied';
 
 export function useLiveLogStream(token: string | null, enabled: boolean) {
