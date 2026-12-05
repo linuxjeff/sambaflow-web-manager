@@ -6,6 +6,10 @@ import type {
 } from '../../shared/types.ts';
 import type { StoredPanelUser } from '../db/store.ts';
 import { PERMISSION_CATALOG } from '../../shared/types.ts';
+import {
+  computePasswordExpiration,
+  DEFAULT_PASSWORD_MAX_AGE_DAYS,
+} from './password.ts';
 
 const VALID_PERMISSIONS = new Set<string>(PERMISSION_CATALOG.map((p) => p.key));
 
@@ -39,10 +43,23 @@ export function resolveAuthenticatedUser(
   const { passwordHash: _omitted, ...safeUser } = user;
   void _omitted;
 
+  const passwordMaxAgeDays =
+    typeof safeUser.passwordMaxAgeDays === 'number'
+      ? safeUser.passwordMaxAgeDays
+      : DEFAULT_PASSWORD_MAX_AGE_DAYS;
+  const passwordLastChangedAt = safeUser.passwordLastChangedAt || safeUser.createdAt;
+  const mustChangePassword = Boolean(safeUser.mustChangePassword);
+  const exp = computePasswordExpiration(passwordLastChangedAt, passwordMaxAgeDays);
+
   return {
     ...safeUser,
+    mustChangePassword,
+    passwordMaxAgeDays,
+    passwordLastChangedAt,
     profileName: profile?.name ?? 'Perfil personalizado',
     groupNames: assignedGroups.map((g) => g.name),
     effectivePermissions: Array.from(permSet),
+    ...exp,
+    passwordChangeRequired: mustChangePassword || exp.passwordExpired,
   };
 }

@@ -17,6 +17,19 @@ import type {
 } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import {
+  isStrongPassword,
+  PasswordStrengthChecklist,
+} from '../auth/PasswordStrengthChecklist';
+
+const PASSWORD_AGE_PRESETS = [
+  { label: '15d', days: 15 },
+  { label: '30d (padrão)', days: 30 },
+  { label: '60d', days: 60 },
+  { label: '90d', days: 90 },
+  { label: '180d', days: 180 },
+  { label: 'Sem expiração', days: 0 },
+];
 
 interface RbacOverviewResponse {
   catalog: PermissionMeta[];
@@ -43,6 +56,8 @@ export function AccessControlView() {
   const [uProfileId, setUProfileId] = useState('profile-samba-operator');
   const [uGroupIds, setUGroupIds] = useState<string[]>([]);
   const [uActive, setUActive] = useState(true);
+  const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
+  const [uMustChangePassword, setUMustChangePassword] = useState(true);
 
   // Profile / Group modal (shared structured permission editor)
   const [roleModalKind, setRoleModalKind] = useState<'profile' | 'group' | null>(null);
@@ -103,6 +118,8 @@ export function AccessControlView() {
     setUProfileId(data?.profiles[1]?.id || 'profile-super-admin');
     setUGroupIds([]);
     setUActive(true);
+    setUPasswordMaxAgeDays(30);
+    setUMustChangePassword(true);
     setUserModalOpen(true);
   };
 
@@ -115,12 +132,23 @@ export function AccessControlView() {
     setUProfileId(u.profileId);
     setUGroupIds(u.groupIds);
     setUActive(u.active);
+    setUPasswordMaxAgeDays(u.passwordMaxAgeDays ?? 30);
+    setUMustChangePassword(u.mustChangePassword ?? false);
     setUserModalOpen(true);
   };
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
+    const targetUsername = editingUser ? editingUser.username : uUsername;
+    if ((!editingUser || uPassword.length > 0) && !isStrongPassword(uPassword, targetUsername)) {
+      setNotice({
+        kind: 'err',
+        text: 'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
+      });
+      return;
+    }
+
     setSaving(true);
     setNotice(null);
     try {
@@ -135,6 +163,8 @@ export function AccessControlView() {
             groupIds: uGroupIds,
             active: uActive,
             password: uPassword || undefined,
+            passwordMaxAgeDays: uPasswordMaxAgeDays,
+            mustChangePassword: uMustChangePassword,
           },
         });
         setNotice({ kind: 'ok', text: `Operador "${editingUser.username}" atualizado.` });
@@ -152,9 +182,16 @@ export function AccessControlView() {
             password: uPassword,
             profileId: uProfileId,
             groupIds: uGroupIds,
+            passwordMaxAgeDays: uPasswordMaxAgeDays,
+            mustChangePassword: uMustChangePassword,
           },
         });
-        setNotice({ kind: 'ok', text: `Operador "${uUsername}" criado com acesso RBAC personalizado.` });
+        setNotice({
+          kind: 'ok',
+          text: `Operador "${uUsername}" criado com política de senha (${
+            uPasswordMaxAgeDays === 0 ? 'sem expiração' : `${uPasswordMaxAgeDays} dias`
+          }).`,
+        });
       }
       setUserModalOpen(false);
       await loadRbac();
@@ -364,6 +401,7 @@ export function AccessControlView() {
                 <th className="px-4 py-3">Perfil Administrativo</th>
                 <th className="px-4 py-3">Grupos de Permissão</th>
                 <th className="px-4 py-3 text-right">Permissões efetivas</th>
+                <th className="px-4 py-3">Política de Senha</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-5 py-3 text-right">Ações</th>
               </tr>
@@ -371,47 +409,76 @@ export function AccessControlView() {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
                     Carregando operadores...
                   </td>
                 </tr>
               ) : !data || data.users.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
                     Nenhuma conta cadastrada no banco local.
                   </td>
                 </tr>
               ) : (
-                data.users.map((u) => (
-                  <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3.5">
-                      <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
-                        {u.username}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">
-                        {u.fullName} · {u.email}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                      {u.profileName}
-                    </td>
-                    <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-400">
-                      {u.groupNames.length > 0 ? u.groupNames.join(' · ') : 'Nenhum grupo extra'}
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                      {u.effectivePermissions.length}/{data.catalog.length}
-                    </td>
-                    <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
-                      <span
-                        className={
-                          u.active
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-red-700 dark:text-red-400'
-                        }
-                      >
-                        {u.active ? 'Ativo' : 'Desativado'}
-                      </span>
-                    </td>
+                data.users.map((u) => {
+                  const ageLabel =
+                    u.passwordMaxAgeDays === 0 ? 'Sem expiração' : `${u.passwordMaxAgeDays}d`;
+                  let policyState = 'Válida';
+                  let policyTone = 'text-slate-500 dark:text-slate-400';
+
+                  if (u.mustChangePassword) {
+                    policyState = 'Troca 1º acesso';
+                    policyTone = 'text-amber-700 dark:text-amber-400 font-medium';
+                  } else if (u.passwordExpired) {
+                    policyState = 'Expirada';
+                    policyTone = 'text-red-700 dark:text-red-400 font-medium';
+                  } else if (u.passwordDaysRemaining !== null) {
+                    policyState = `Expira em ${u.passwordDaysRemaining}d`;
+                    policyTone =
+                      u.passwordDaysRemaining <= 5
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-slate-500 dark:text-slate-400';
+                  }
+
+                  return (
+                    <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3.5">
+                        <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                          {u.username}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          {u.fullName} · {u.email}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                        {u.profileName}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-400">
+                        {u.groupNames.length > 0 ? u.groupNames.join(' · ') : 'Nenhum grupo extra'}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                        {u.effectivePermissions.length}/{data.catalog.length}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs whitespace-nowrap tabular-nums">
+                        <span className="font-mono text-slate-700 dark:text-slate-300">
+                          {ageLabel}
+                        </span>
+                        <span className="mx-1.5 text-slate-300 dark:text-slate-700" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className={policyTone}>{policyState}</span>
+                      </td>
+                      <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
+                        <span
+                          className={
+                            u.active
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }
+                        >
+                          {u.active ? 'Ativo' : 'Desativado'}
+                        </span>
+                      </td>
                     <td className="px-5 py-3.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-2">
                         <button
@@ -433,9 +500,10 @@ export function AccessControlView() {
                           </button>
                         )}
                       </div>
-                    </td>
-                  </tr>
-                ))
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -611,16 +679,84 @@ export function AccessControlView() {
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {editingUser ? 'Redefinir senha (opcional)' : 'Senha de acesso (mín. 8 caracteres)'}
+                  {editingUser
+                    ? 'Redefinir senha temporária (opcional)'
+                    : 'Senha inicial forte (mín. 8 caracteres)'}
                 </label>
                 <input
                   type="password"
                   required={!editingUser}
                   minLength={editingUser ? 0 : 8}
                   value={uPassword}
-                  onChange={(e) => setUPassword(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (editingUser && uPassword.length === 0 && next.length > 0) {
+                      setUMustChangePassword(true);
+                    }
+                    setUPassword(next);
+                  }}
+                  placeholder={editingUser ? 'Deixe vazio para manter a senha atual' : 'Senha forte inicial'}
                   className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
+                {(!editingUser || uPassword.length > 0) && (
+                  <PasswordStrengthChecklist
+                    password={uPassword}
+                    username={editingUser ? editingUser.username : uUsername}
+                  />
+                )}
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="rbac-password-max-age"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Vida útil da senha (dias)
+                  </label>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Padrão: 30 dias · 0 = sem expiração
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    id="rbac-password-max-age"
+                    type="number"
+                    min={0}
+                    max={3650}
+                    value={uPasswordMaxAgeDays}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      setUPasswordMaxAgeDays(Number.isNaN(val) ? 0 : Math.max(0, Math.min(3650, val)));
+                    }}
+                    className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-mono tabular-nums"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {PASSWORD_AGE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.days}
+                        type="button"
+                        onClick={() => setUPasswordMaxAgeDays(preset.days)}
+                        className={`rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                          uPasswordMaxAgeDays === preset.days
+                            ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={uMustChangePassword}
+                    onChange={(e) => setUMustChangePassword(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                  />
+                  Exigir troca obrigatória da senha no primeiro/próximo acesso
+                </label>
               </div>
 
               <div>

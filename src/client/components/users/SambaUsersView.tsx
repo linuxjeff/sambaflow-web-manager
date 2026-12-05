@@ -11,8 +11,74 @@ import {
 import type { SambaGroup, SambaShare, SambaUserAccount } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import {
+  isStrongPassword,
+  PasswordStrengthChecklist,
+} from '../auth/PasswordStrengthChecklist';
 
 type AccessLevel = 'none' | 'read' | 'write' | 'admin';
+
+const PASSWORD_AGE_PRESETS = [
+  { label: '15d', days: 15 },
+  { label: '30d (padrão)', days: 30 },
+  { label: '60d', days: 60 },
+  { label: '90d', days: 90 },
+  { label: '180d', days: 180 },
+  { label: 'Sem expiração', days: 0 },
+];
+
+function computeSambaPasswordStatus(u: SambaUserAccount): {
+  ageLabel: string;
+  stateLabel: string;
+  toneClass: string;
+} {
+  const maxDays = u.passwordMaxAgeDays ?? 30;
+  const ageLabel = maxDays === 0 ? 'Sem expiração' : `${maxDays}d`;
+
+  if (u.mustChangePassword) {
+    return {
+      ageLabel,
+      stateLabel: 'Troca 1º acesso',
+      toneClass: 'text-amber-700 dark:text-amber-400 font-medium',
+    };
+  }
+
+  if (maxDays === 0) {
+    return {
+      ageLabel,
+      stateLabel: 'Válida',
+      toneClass: 'text-slate-500 dark:text-slate-400',
+    };
+  }
+
+  const lastMs = Date.parse(u.passwordLastSet);
+  if (Number.isNaN(lastMs)) {
+    return {
+      ageLabel,
+      stateLabel: 'Válida',
+      toneClass: 'text-slate-500 dark:text-slate-400',
+    };
+  }
+
+  const expiresMs = lastMs + maxDays * 24 * 60 * 60 * 1000;
+  const remaining = Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000));
+  if (remaining <= 0) {
+    return {
+      ageLabel,
+      stateLabel: 'Expirada',
+      toneClass: 'text-red-700 dark:text-red-400 font-medium',
+    };
+  }
+
+  return {
+    ageLabel,
+    stateLabel: `Expira em ${remaining}d`,
+    toneClass:
+      remaining <= 5
+        ? 'text-amber-700 dark:text-amber-400 font-medium'
+        : 'text-slate-500 dark:text-slate-400',
+  };
+}
 
 function resolvePrincipalLevel(share: SambaShare, principal: string): AccessLevel {
   if (share.adminUsers.includes(principal)) return 'admin';
@@ -40,6 +106,8 @@ export function SambaUsersView() {
   const [uPassword, setUPassword] = useState('');
   const [uGroups, setUGroups] = useState<string[]>(['colaboradores']);
   const [uEnabled, setUEnabled] = useState(true);
+  const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
+  const [uMustChangePassword, setUMustChangePassword] = useState(true);
 
   // Create group modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -83,6 +151,8 @@ export function SambaUsersView() {
     setUPassword('');
     setUGroups([groups[0]?.name || 'colaboradores']);
     setUEnabled(true);
+    setUPasswordMaxAgeDays(30);
+    setUMustChangePassword(true);
     setUserModalOpen(true);
   };
 
@@ -93,12 +163,23 @@ export function SambaUsersView() {
     setUPassword('');
     setUGroups(u.groups);
     setUEnabled(u.enabled);
+    setUPasswordMaxAgeDays(u.passwordMaxAgeDays ?? 30);
+    setUMustChangePassword(u.mustChangePassword ?? false);
     setUserModalOpen(true);
   };
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
+    const targetUsername = editingUser ? editingUser.username : uUsername;
+    if ((!editingUser || uPassword.length > 0) && !isStrongPassword(uPassword, targetUsername)) {
+      setNotice({
+        kind: 'err',
+        text: 'A senha SMB precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
+      });
+      return;
+    }
+
     setSaving(true);
     setNotice(null);
     try {
@@ -111,6 +192,8 @@ export function SambaUsersView() {
             groups: uGroups,
             enabled: uEnabled,
             password: uPassword || undefined,
+            passwordMaxAgeDays: uPasswordMaxAgeDays,
+            mustChangePassword: uMustChangePassword,
           },
         });
         setNotice({ kind: 'ok', text: `Conta Samba "${editingUser.username}" atualizada.` });
@@ -124,9 +207,16 @@ export function SambaUsersView() {
             password: uPassword,
             primaryGroup: uGroups[0] || 'colaboradores',
             groups: uGroups,
+            passwordMaxAgeDays: uPasswordMaxAgeDays,
+            mustChangePassword: uMustChangePassword,
           },
         });
-        setNotice({ kind: 'ok', text: `Conta Samba "${uUsername}" criada com sucesso.` });
+        setNotice({
+          kind: 'ok',
+          text: `Conta Samba "${uUsername}" criada (${
+            uPasswordMaxAgeDays === 0 ? 'sem expiração' : `vida útil de ${uPasswordMaxAgeDays} dias`
+          }).`,
+        });
       }
       setUserModalOpen(false);
       await loadAll();
@@ -317,6 +407,7 @@ export function SambaUsersView() {
                 <th className="px-5 py-3">Usuário</th>
                 <th className="px-4 py-3 text-right">UID</th>
                 <th className="px-4 py-3">Grupos POSIX</th>
+                <th className="px-4 py-3">Política de Senha</th>
                 <th className="px-4 py-3">Status SMB</th>
                 <th className="px-5 py-3 text-right">Ações</th>
               </tr>
@@ -324,61 +415,73 @@ export function SambaUsersView() {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
                     Carregando base pdbedit...
                   </td>
                 </tr>
               ) : (
-                users.map((u) => (
-                  <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3.5">
-                      <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
-                        {u.username}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">{u.fullName}</div>
-                    </td>
-                    <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-                      {u.unixUid}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
-                      {u.groups.map((g) => `@${g}`).join(' · ')}
-                    </td>
-                    <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
-                      <span
-                        className={
-                          u.enabled
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        }
-                      >
-                        {u.enabled ? 'Habilitado' : 'Bloqueado'}
-                      </span>
-                    </td>
-                    <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                      {canWriteUsers ? (
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openEditUser(u)}
-                            className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            Editar / Senha
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteUser(u)}
-                            className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            Excluir
-                          </button>
+                users.map((u) => {
+                  const pwdStatus = computeSambaPasswordStatus(u);
+                  return (
+                    <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3.5">
+                        <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                          {u.username}
                         </div>
-                      ) : (
-                        <span className="text-xs text-slate-400">Somente leitura</span>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{u.fullName}</div>
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+                        {u.unixUid}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-xs text-slate-700 dark:text-slate-300">
+                        {u.groups.map((g) => `@${g}`).join(' · ')}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs whitespace-nowrap tabular-nums">
+                        <span className="font-mono text-slate-700 dark:text-slate-300">
+                          {pwdStatus.ageLabel}
+                        </span>
+                        <span className="mx-1.5 text-slate-300 dark:text-slate-700" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className={pwdStatus.toneClass}>{pwdStatus.stateLabel}</span>
+                      </td>
+                      <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
+                        <span
+                          className={
+                            u.enabled
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }
+                        >
+                          {u.enabled ? 'Habilitado' : 'Bloqueado'}
+                        </span>
+                      </td>
+                      <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                        {canWriteUsers ? (
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEditUser(u)}
+                              className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              Editar / Senha
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(u)}
+                              className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Excluir
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">Somente leitura</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -532,9 +635,9 @@ export function SambaUsersView() {
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-semibold text-slate-900 dark:text-white">
                 {editingUser ? `Editar conta ${editingUser.username}` : 'Provisionar usuário Samba'}
@@ -579,16 +682,83 @@ export function SambaUsersView() {
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {editingUser ? 'Nova senha SMB (deixe vazio para manter)' : 'Senha SMB (mín. 8 caracteres)'}
+                  {editingUser
+                    ? 'Nova senha SMB forte (deixe vazio para manter)'
+                    : 'Senha SMB forte (mín. 8 caracteres)'}
                 </label>
                 <input
                   type="password"
                   required={!editingUser}
                   minLength={editingUser ? 0 : 8}
                   value={uPassword}
-                  onChange={(e) => setUPassword(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (editingUser && uPassword.length === 0 && next.length > 0) {
+                      setUMustChangePassword(true);
+                    }
+                    setUPassword(next);
+                  }}
                   className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
+                {(!editingUser || uPassword.length > 0) && (
+                  <PasswordStrengthChecklist
+                    password={uPassword}
+                    username={editingUser ? editingUser.username : uUsername}
+                  />
+                )}
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="samba-password-max-age"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Vida útil da senha (dias)
+                  </label>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Padrão: 30 dias · 0 = sem expiração
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    id="samba-password-max-age"
+                    type="number"
+                    min={0}
+                    max={3650}
+                    value={uPasswordMaxAgeDays}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10);
+                      setUPasswordMaxAgeDays(Number.isNaN(val) ? 0 : Math.max(0, Math.min(3650, val)));
+                    }}
+                    className="w-24 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-sm font-mono tabular-nums"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {PASSWORD_AGE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.days}
+                        type="button"
+                        onClick={() => setUPasswordMaxAgeDays(preset.days)}
+                        className={`rounded border px-2 py-1 text-xs font-medium transition-colors ${
+                          uPasswordMaxAgeDays === preset.days
+                            ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={uMustChangePassword}
+                    onChange={(e) => setUMustChangePassword(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                  />
+                  Exigir troca da senha no primeiro/próximo acesso (pdbedit / chage -d 0)
+                </label>
               </div>
 
               <div>

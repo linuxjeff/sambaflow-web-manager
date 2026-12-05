@@ -54,8 +54,6 @@ install -m 0440 "$ROOT_DIR/packaging/sudoers/sambaguard" \
   "$STAGE_DIR/etc/sudoers.d/sambaguard"
 install -m 0644 "$ROOT_DIR/packaging/env/sambaguard.env.default" \
   "$STAGE_DIR/usr/share/sambaguard-web/sambaguard.env.default"
-install -m 0600 "$ROOT_DIR/packaging/env/sambaguard.env.default" \
-  "$STAGE_DIR/etc/sambaguard/sambaguard.env"
 
 if [ -f "$ROOT_DIR/README.md" ]; then
   install -m 0644 "$ROOT_DIR/README.md" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/README.md"

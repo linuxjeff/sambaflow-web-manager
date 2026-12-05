@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
-import { validatePasswordStrength } from '../auth/password.ts';
+import {
+  DEFAULT_PASSWORD_MAX_AGE_DAYS,
+  sanitizePasswordMaxAgeDays,
+  validatePasswordStrength,
+} from '../auth/password.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import { sanitizePrincipalList, writeSmbConf } from '../samba/smbConfParser.ts';
@@ -40,11 +44,24 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     res.status(400).json({ error: 'Informe o nome completo do usuário Samba.' });
     return;
   }
-  const pwdErr = validatePasswordStrength(password);
+  const pwdErr = validatePasswordStrength(password, username);
   if (pwdErr) {
     res.status(400).json({ error: `Senha SMB: ${pwdErr}` });
     return;
   }
+
+  let passwordMaxAgeDays = DEFAULT_PASSWORD_MAX_AGE_DAYS;
+  try {
+    passwordMaxAgeDays = sanitizePasswordMaxAgeDays(
+      req.body?.passwordMaxAgeDays,
+      DEFAULT_PASSWORD_MAX_AGE_DAYS
+    );
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Vida útil de senha inválida.' });
+    return;
+  }
+
+  const mustChangePassword = req.body?.mustChangePassword !== false;
 
   const state = stateStore.get();
   if (state.sambaUsers.some((u) => u.username === username)) {
@@ -70,6 +87,8 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     homeDir: `/home/${username}`,
     createdAt: now,
     passwordLastSet: now,
+    mustChangePassword,
+    passwordMaxAgeDays,
   };
 
   stateStore.update((draft) => {
@@ -86,7 +105,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.created',
-    message: `Conta Samba "${username}" (UID ${nextUid}) provisionada nos grupos [${created.groups.join(', ')}].`,
+    message: `Conta Samba "${username}" (UID ${nextUid}) provisionada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.status(201).json({ user: created });
@@ -115,11 +134,30 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
       )
     : existing.groups;
 
+  let passwordMaxAgeDays = existing.passwordMaxAgeDays ?? DEFAULT_PASSWORD_MAX_AGE_DAYS;
+  try {
+    passwordMaxAgeDays = sanitizePasswordMaxAgeDays(
+      req.body?.passwordMaxAgeDays,
+      passwordMaxAgeDays
+    );
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Vida útil de senha inválida.' });
+    return;
+  }
+
+  let mustChangePassword =
+    typeof req.body?.mustChangePassword === 'boolean'
+      ? req.body.mustChangePassword
+      : Boolean(existing.mustChangePassword);
+
   if (newPassword.length > 0) {
-    const pwdErr = validatePasswordStrength(newPassword);
+    const pwdErr = validatePasswordStrength(newPassword, existing.username);
     if (pwdErr) {
       res.status(400).json({ error: `Senha SMB: ${pwdErr}` });
       return;
+    }
+    if (typeof req.body?.mustChangePassword !== 'boolean') {
+      mustChangePassword = true;
     }
   }
 
@@ -129,6 +167,8 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     target.fullName = fullName || target.fullName;
     target.enabled = enabled;
     target.groups = groups;
+    target.passwordMaxAgeDays = passwordMaxAgeDays;
+    target.mustChangePassword = mustChangePassword;
     if (groups.length > 0 && !groups.includes(target.primaryGroup)) {
       target.primaryGroup = groups[0];
     }
@@ -151,7 +191,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.updated',
-    message: `Conta Samba "${existing.username}" atualizada (status: ${enabled ? 'ativa' : 'bloqueada'}${newPassword ? ', senha redefinida' : ''}).`,
+    message: `Conta Samba "${existing.username}" atualizada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.json({ user: stateStore.get().sambaUsers.find((u) => u.id === id) });

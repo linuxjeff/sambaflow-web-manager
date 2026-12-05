@@ -1,6 +1,8 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { serverConfig } from './src/server/config.ts';
 import { authRouter } from './src/server/routes/authRoutes.ts';
@@ -11,6 +13,18 @@ import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
 import { sharesRouter } from './src/server/routes/sharesRoutes.ts';
 import { initializeSmbConfOnBoot } from './src/server/samba/systemAdapter.ts';
 import { attachLogWebSocket } from './src/server/ws/logSocket.ts';
+
+function resolveStaticDistDir(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  if (fs.existsSync(path.join(currentDir, 'index.html'))) {
+    return currentDir;
+  }
+  const cwdDist = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(path.join(cwdDist, 'index.html'))) {
+    return cwdDist;
+  }
+  return cwdDist;
+}
 
 async function bootstrap(): Promise<void> {
   initializeSmbConfOnBoot();
@@ -60,10 +74,31 @@ async function bootstrap(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir, { index: false }));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const distDir = resolveStaticDistDir();
+    const indexHtmlPath = path.join(distDir, 'index.html');
+
+    // Never expose the bundled backend file via static middleware
+    app.use((req, res, next) => {
+      if (req.path === '/server.mjs' || req.path.endsWith('/server.mjs')) {
+        res.status(404).end();
+        return;
+      }
+      next();
+    });
+
+    app.use(express.static(distDir));
+
+    // Express 4 & 5 compatible SPA fallback for GET/HEAD navigation routes
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(500).send('Frontend build (dist/index.html) não encontrado.');
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 

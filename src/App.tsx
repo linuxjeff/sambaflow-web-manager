@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './client/context/AuthContext';
 import { LoginView } from './client/components/auth/LoginView';
+import { ForcePasswordChangeView } from './client/components/auth/ForcePasswordChangeView';
 import { AppShell } from './client/components/layout/AppShell';
 import { OverviewView, type NavSection } from './client/components/dashboard/OverviewView';
 import { SharesView } from './client/components/shares/SharesView';
@@ -30,6 +31,10 @@ function WorkspaceApp() {
 
   if (!user) {
     return <LoginView />;
+  }
+
+  if (user.passwordChangeRequired) {
+    return <ForcePasswordChangeView />;
   }
 
   const handleShareDirectory = (fullPath: string) => {

@@ -20,6 +20,7 @@ interface AuthContextValue {
     email: string;
     password: string;
   }) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   hasPermission: (perm: PermissionKey) => boolean;
@@ -70,6 +71,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      if (!token) throw new Error('Sessão não encontrada.');
+      const res = await apiRequest<{ ok: boolean; token: string; user: AuthenticatedUser }>(
+        '/api/auth/change-password',
+        {
+          method: 'POST',
+          token,
+          body: { currentPassword, newPassword },
+        }
+      );
+      setToken(res.token);
+      setUser(res.user);
+    },
+    [token]
+  );
+
   const logout = useCallback(async () => {
     if (token) {
       try {
@@ -106,6 +124,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loading,
         login,
         setupInitialAdmin,
+        changePassword,
         logout,
         refreshUser,
         hasPermission,

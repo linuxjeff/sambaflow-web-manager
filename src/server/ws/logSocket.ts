@@ -65,11 +65,17 @@ export function attachLogWebSocket(server: http.Server): WebSocketServer {
 
         if (msg.type === 'auth') {
           const user = authenticateToken(msg.token);
-          if (!user || !user.effectivePermissions.includes('logs:read')) {
+          if (
+            !user ||
+            user.passwordChangeRequired ||
+            !user.effectivePermissions.includes('logs:read')
+          ) {
             ws.send(
               JSON.stringify({
                 type: 'error',
-                message: 'Acesso negado ao stream de logs (permissão logs:read necessária).',
+                message: user?.passwordChangeRequired
+                  ? 'Troca obrigatória de senha pendente antes de acessar os logs.'
+                  : 'Acesso negado ao stream de logs (permissão logs:read necessária).',
               })
             );
             ws.close(4003, 'Forbidden');

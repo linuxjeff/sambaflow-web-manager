@@ -95,6 +95,7 @@ export function authenticateToken(rawToken: string | undefined): AuthenticatedUs
   const state = stateStore.get();
   if (session.isEnvAdmin) {
     const superProfile = state.profiles.find((p) => p.id === 'profile-super-admin');
+    const epoch = new Date(0).toISOString();
     return {
       id: 'env-super-admin',
       username: serverConfig.adminUsernameEnv,
@@ -103,11 +104,18 @@ export function authenticateToken(rawToken: string | undefined): AuthenticatedUs
       profileId: 'profile-super-admin',
       groupIds: ['group-infra-linux'],
       active: true,
-      createdAt: new Date(0).toISOString(),
+      mustChangePassword: false,
+      passwordMaxAgeDays: 0,
+      passwordLastChangedAt: epoch,
+      createdAt: epoch,
       lastLoginAt: new Date().toISOString(),
       profileName: superProfile?.name ?? 'Super Administrador',
       groupNames: ['Infraestrutura Linux'],
       effectivePermissions: superProfile?.permissions ?? [],
+      passwordExpiresAt: null,
+      passwordExpired: false,
+      passwordDaysRemaining: null,
+      passwordChangeRequired: false,
     };
   }
 
@@ -131,7 +139,11 @@ export function extractBearerToken(req: Request): string | undefined {
   return header.slice(7).trim();
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+export function requireAuthAllowPasswordChange(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): void {
   const token = extractBearerToken(req);
   const user = authenticateToken(token);
   if (!user) {
@@ -143,10 +155,38 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   next();
 }
 
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const user = authenticateToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+    return;
+  }
+  if (user.passwordChangeRequired) {
+    res.status(403).json({
+      error: user.passwordExpired
+        ? 'Sua senha expirou. Defina uma nova senha forte para continuar.'
+        : 'Troca obrigatória de senha no primeiro acesso. Defina sua nova senha forte para continuar.',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
+    return;
+  }
+  req.user = user;
+  req.authToken = token;
+  next();
+}
+
 export function requirePermission(permission: PermissionKey) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
       res.status(401).json({ error: 'Autenticação obrigatória.' });
+      return;
+    }
+    if (req.user.passwordChangeRequired) {
+      res.status(403).json({
+        error: 'Troca obrigatória de senha pendente.',
+        code: 'PASSWORD_CHANGE_REQUIRED',
+      });
       return;
     }
     if (!req.user.effectivePermissions.includes(permission)) {

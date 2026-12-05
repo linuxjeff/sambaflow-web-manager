@@ -87,10 +87,38 @@ jobs:
           id sambaguard
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
+          SECRET_BEFORE="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          apt-get install -y --reinstall --no-install-recommends ./pkg/*.deb
+          SECRET_AFTER="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          test "$SECRET_BEFORE" = "$SECRET_AFTER"
           test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V
+          # Smoke test HTTP do servidor em producao (GET / e /api/health)
+          (
+            set -a
+            . /etc/sambaguard/sambaguard.env
+            set +a
+            PORT=13000 DATA_DIR=/tmp/sg-smoke SAMBA_MODE=sandbox \
+              node /opt/sambaguard-web/dist/server.mjs &
+            PID=$!
+            trap "kill $PID 2>/dev/null || true" EXIT
+            sleep 2
+            node -e '
+              (async () => {
+                const root = await fetch("http://127.0.0.1:13000/");
+                const html = await root.text();
+                if (!root.ok || !html.toLowerCase().includes("<!doctype html>")) {
+                  throw new Error("GET / falhou: " + root.status);
+                }
+                const health = await fetch("http://127.0.0.1:13000/api/health");
+                if (!health.ok) throw new Error("GET /api/health falhou: " + health.status);
+                const bundle = await fetch("http://127.0.0.1:13000/server.mjs");
+                if (bundle.status !== 404) throw new Error("GET /server.mjs deveria retornar 404");
+              })().catch((e) => { console.error(e); process.exit(1); });
+            '
+          )
 
   verify-ubuntu-2604:
     name: Verify APT Install on Ubuntu 26.04 LTS (Resolute)
@@ -115,10 +143,38 @@ jobs:
           id sambaguard
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
+          SECRET_BEFORE="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          apt-get install -y --reinstall --no-install-recommends ./pkg/*.deb
+          SECRET_AFTER="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          test "$SECRET_BEFORE" = "$SECRET_AFTER"
           test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V
+          # Smoke test HTTP do servidor em producao (GET / e /api/health)
+          (
+            set -a
+            . /etc/sambaguard/sambaguard.env
+            set +a
+            PORT=13000 DATA_DIR=/tmp/sg-smoke SAMBA_MODE=sandbox \
+              node /opt/sambaguard-web/dist/server.mjs &
+            PID=$!
+            trap "kill $PID 2>/dev/null || true" EXIT
+            sleep 2
+            node -e '
+              (async () => {
+                const root = await fetch("http://127.0.0.1:13000/");
+                const html = await root.text();
+                if (!root.ok || !html.toLowerCase().includes("<!doctype html>")) {
+                  throw new Error("GET / falhou: " + root.status);
+                }
+                const health = await fetch("http://127.0.0.1:13000/api/health");
+                if (!health.ok) throw new Error("GET /api/health falhou: " + health.status);
+                const bundle = await fetch("http://127.0.0.1:13000/server.mjs");
+                if (bundle.status !== 404) throw new Error("GET /server.mjs deveria retornar 404");
+              })().catch((e) => { console.error(e); process.exit(1); });
+            '
+          )
 
   publish-release:
     name: Publish GitHub Release (.deb)

@@ -248,6 +248,8 @@ function createInitialState(shareRoot: string): PersistedState {
         homeDir: '/home/rafael.mendes',
         createdAt: now,
         passwordLastSet: now,
+        mustChangePassword: false,
+        passwordMaxAgeDays: 30,
       },
       {
         id: 'smb-u-2',
@@ -260,6 +262,8 @@ function createInitialState(shareRoot: string): PersistedState {
         homeDir: '/home/camila.souza',
         createdAt: now,
         passwordLastSet: now,
+        mustChangePassword: true,
+        passwordMaxAgeDays: 30,
       },
       {
         id: 'smb-u-3',
@@ -272,6 +276,8 @@ function createInitialState(shareRoot: string): PersistedState {
         homeDir: '/home/lucas.ferreira',
         createdAt: now,
         passwordLastSet: now,
+        mustChangePassword: false,
+        passwordMaxAgeDays: 30,
       },
       {
         id: 'smb-u-4',
@@ -284,6 +290,8 @@ function createInitialState(shareRoot: string): PersistedState {
         homeDir: '/var/lib/sambaguard/backup',
         createdAt: now,
         passwordLastSet: now,
+        mustChangePassword: false,
+        passwordMaxAgeDays: 90,
       },
     ],
     sambaGroups: [
@@ -340,6 +348,16 @@ class StateStore {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw) as PersistedState;
         if (parsed && Array.isArray(parsed.profiles) && Array.isArray(parsed.shares)) {
+          // Backfill password policy fields on pre-existing persisted records
+          for (const u of parsed.panelUsers ?? []) {
+            if (typeof u.mustChangePassword !== 'boolean') u.mustChangePassword = false;
+            if (typeof u.passwordMaxAgeDays !== 'number') u.passwordMaxAgeDays = 30;
+            if (!u.passwordLastChangedAt) u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
+          }
+          for (const su of parsed.sambaUsers ?? []) {
+            if (typeof su.mustChangePassword !== 'boolean') su.mustChangePassword = false;
+            if (typeof su.passwordMaxAgeDays !== 'number') su.passwordMaxAgeDays = 30;
+          }
           return parsed;
         }
       } catch {

@@ -124,6 +124,9 @@ export interface PanelUser {
   profileId: string;
   groupIds: string[];
   active: boolean;
+  mustChangePassword: boolean;
+  passwordMaxAgeDays: number; // 0 = sem expiração; padrão = 30
+  passwordLastChangedAt: string;
   createdAt: string;
   lastLoginAt: string | null;
 }
@@ -132,6 +135,10 @@ export interface AuthenticatedUser extends PanelUser {
   profileName: string;
   groupNames: string[];
   effectivePermissions: PermissionKey[];
+  passwordExpiresAt: string | null;
+  passwordExpired: boolean;
+  passwordDaysRemaining: number | null;
+  passwordChangeRequired: boolean;
 }
 
 export interface SambaGlobalConfig {
@@ -178,6 +185,8 @@ export interface SambaUserAccount {
   homeDir: string;
   createdAt: string;
   passwordLastSet: string;
+  mustChangePassword: boolean;
+  passwordMaxAgeDays: number; // 0 = sem expiração; padrão = 30
 }
 
 export interface SambaGroup {

@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  CheckCircle2,
   FolderOpen,
   HardDrive,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -16,6 +19,10 @@ import {
 } from 'lucide-react';
 import type { PermissionKey } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
+import {
+  isStrongPassword,
+  PasswordStrengthChecklist,
+} from '../auth/PasswordStrengthChecklist';
 import type { NavSection } from '../dashboard/OverviewView';
 
 interface NavItem {
@@ -63,12 +70,75 @@ export function AppShell({
   onToggleTheme: () => void;
   children: React.ReactNode;
 }) {
-  const { user, logout, hasPermission } = useAuth();
+  const { user, logout, hasPermission, changePassword } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [curPassword, setCurPassword] = useState('');
+  const [nextPassword, setNextPassword] = useState('');
+  const [confirmNextPassword, setConfirmNextPassword] = useState('');
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [pwdFeedback, setPwdFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const visibleItems = NAV_ITEMS.filter(
     (item) => !item.requiredPermission || hasPermission(item.requiredPermission)
   );
+
+  const openPasswordModal = () => {
+    setCurPassword('');
+    setNextPassword('');
+    setConfirmNextPassword('');
+    setPwdFeedback(null);
+    setPwdModalOpen(true);
+    setMobileMenuOpen(false);
+  };
+
+  const handleSelfPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdFeedback(null);
+
+    if (!isStrongPassword(nextPassword, user?.username)) {
+      setPwdFeedback({
+        kind: 'err',
+        text: 'A nova senha não cumpre todos os requisitos de segurança.',
+      });
+      return;
+    }
+
+    if (nextPassword !== confirmNextPassword) {
+      setPwdFeedback({
+        kind: 'err',
+        text: 'A confirmação da nova senha não coincide.',
+      });
+      return;
+    }
+
+    setPwdBusy(true);
+    try {
+      await changePassword(curPassword, nextPassword);
+      setPwdFeedback({ kind: 'ok', text: 'Senha alterada com sucesso.' });
+      setCurPassword('');
+      setNextPassword('');
+      setConfirmNextPassword('');
+      window.setTimeout(() => {
+        setPwdModalOpen(false);
+        setPwdFeedback(null);
+      }, 900);
+    } catch (err) {
+      setPwdFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Não foi possível alterar a senha.',
+      });
+    } finally {
+      setPwdBusy(false);
+    }
+  };
+
+  const passwordMetaLabel =
+    user?.passwordMaxAgeDays === 0
+      ? 'Senha sem expiração'
+      : user?.passwordDaysRemaining !== null && user?.passwordDaysRemaining !== undefined
+        ? `Senha expira em ${user.passwordDaysRemaining}d`
+        : null;
 
   const renderNav = () => (
     <nav aria-label="Navegação principal" className="flex-1 px-3 py-4 space-y-1">
@@ -120,9 +190,31 @@ export function AppShell({
             <div className="text-slate-500 dark:text-slate-400 truncate mt-0.5">
               {user?.profileName}
             </div>
+            {passwordMetaLabel && (
+              <div
+                className={`mt-1 text-[11px] tabular-nums ${
+                  user?.passwordDaysRemaining !== null &&
+                  user?.passwordDaysRemaining !== undefined &&
+                  user.passwordDaysRemaining <= 5
+                    ? 'text-amber-700 dark:text-amber-400 font-medium'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}
+              >
+                {passwordMetaLabel}
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center justify-between gap-2 pt-1">
+          <button
+            type="button"
+            onClick={openPasswordModal}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            Alterar minha senha
+          </button>
+
+          <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={onToggleTheme}
@@ -166,21 +258,31 @@ export function AppShell({
               </button>
             </div>
             {renderNav()}
-            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
               <button
                 type="button"
-                onClick={onToggleTheme}
-                className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                onClick={openPasswordModal}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                {darkMode ? 'Tema Claro' : 'Tema Escuro'}
+                <KeyRound className="h-3.5 w-3.5" />
+                Alterar minha senha
               </button>
-              <button
-                type="button"
-                onClick={() => void logout()}
-                className="text-xs font-medium text-red-600 dark:text-red-400"
-              >
-                Sair
-              </button>
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  {darkMode ? 'Tema Claro' : 'Tema Escuro'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void logout()}
+                  className="text-xs font-medium text-red-600 dark:text-red-400"
+                >
+                  Sair
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -218,6 +320,111 @@ export function AppShell({
 
         <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">{children}</main>
       </div>
+
+      {/* Self-service change password modal */}
+      {pwdModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Alterar senha da conta
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPwdModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSelfPasswordChange} className="p-6 space-y-4">
+              {pwdFeedback && (
+                <div
+                  className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+                    pwdFeedback.kind === 'ok'
+                      ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                      : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {pwdFeedback.kind === 'ok' ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{pwdFeedback.text}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Senha atual
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={curPassword}
+                  onChange={(e) => setCurPassword(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Nova senha forte
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={nextPassword}
+                  onChange={(e) => setNextPassword(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+                <PasswordStrengthChecklist password={nextPassword} username={user?.username} />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Confirmar nova senha
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={confirmNextPassword}
+                  onChange={(e) => setConfirmNextPassword(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPwdModalOpen(false)}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={pwdBusy}
+                  className="rounded-lg bg-sky-700 hover:bg-sky-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                >
+                  {pwdBusy ? 'Atualizando...' : 'Atualizar senha'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

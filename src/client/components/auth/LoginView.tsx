@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Lock, Server, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { isStrongPassword, PasswordStrengthChecklist } from './PasswordStrengthChecklist';
 
 export function LoginView() {
   const { status, login, setupInitialAdmin } = useAuth();
@@ -18,6 +19,11 @@ export function LoginView() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (isSetup && !isStrongPassword(password, username)) {
+      setError('A senha deve atender a todos os requisitos de senha forte.');
+      return;
+    }
 
     if (isSetup && password !== confirmPassword) {
       setError('A confirmação de senha não confere.');
@@ -214,6 +220,7 @@ export function LoginView() {
                     {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
+                {isSetup && <PasswordStrengthChecklist password={password} username={username} />}
               </div>
 
               {isSetup && (

@@ -2,12 +2,17 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
-import { hashPassword, validatePasswordStrength, verifyPassword } from '../auth/password.ts';
+import {
+  DEFAULT_PASSWORD_MAX_AGE_DAYS,
+  hashPassword,
+  validatePasswordStrength,
+  verifyPassword,
+} from '../auth/password.ts';
 import { resolveAuthenticatedUser } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
   createSession,
-  requireAuth,
+  requireAuthAllowPasswordChange,
   revokeSession,
   revokeSessionsForUser,
 } from '../auth/session.ts';
@@ -26,6 +31,7 @@ authRouter.get('/status', (_req, res) => {
     requiresInitialSetup,
     hasEnvAdmin,
     mode: serverConfig.mode,
+    defaultPasswordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
   });
 });
 
@@ -54,7 +60,7 @@ authRouter.post('/setup', (req, res) => {
     return;
   }
 
-  const pwdError = validatePasswordStrength(password);
+  const pwdError = validatePasswordStrength(password, username);
   if (pwdError) {
     res.status(400).json({ error: pwdError });
     return;
@@ -74,6 +80,9 @@ authRouter.post('/setup', (req, res) => {
       profileId: 'profile-super-admin',
       groupIds: ['group-infra-linux'],
       active: true,
+      mustChangePassword: false,
+      passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,
+      passwordLastChangedAt: now,
       createdAt: now,
       lastLoginAt: now,
       passwordHash,
@@ -96,7 +105,7 @@ authRouter.post('/setup', (req, res) => {
     username: created.username,
     clientIp: req.ip,
     action: 'auth.initial_setup',
-    message: `Conta inicial Super Administrador "${created.username}" configurada com sucesso.`,
+    message: `Conta inicial Super Administrador "${created.username}" configurada (expiração padrão: ${DEFAULT_PASSWORD_MAX_AGE_DAYS} dias).`,
   });
 
   res.status(201).json({ token, user: authUser });
@@ -123,6 +132,7 @@ authRouter.post('/login', (req, res) => {
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
       const token = createSession('env-super-admin', true);
       const superProfile = state.profiles.find((p) => p.id === 'profile-super-admin');
+      const epoch = new Date(0).toISOString();
       const authUser = {
         id: 'env-super-admin',
         username: serverConfig.adminUsernameEnv,
@@ -131,11 +141,18 @@ authRouter.post('/login', (req, res) => {
         profileId: 'profile-super-admin',
         groupIds: ['group-infra-linux'],
         active: true,
-        createdAt: new Date(0).toISOString(),
+        mustChangePassword: false,
+        passwordMaxAgeDays: 0,
+        passwordLastChangedAt: epoch,
+        createdAt: epoch,
         lastLoginAt: new Date().toISOString(),
         profileName: superProfile?.name ?? 'Super Administrador',
         groupNames: ['Infraestrutura Linux'],
         effectivePermissions: superProfile?.permissions ?? [],
+        passwordExpiresAt: null,
+        passwordExpired: false,
+        passwordDaysRemaining: null,
+        passwordChangeRequired: false,
       };
 
       logEngine.record({
@@ -182,18 +199,20 @@ authRouter.post('/login', (req, res) => {
     level: 'audit',
     username: authUser.username,
     clientIp: req.ip,
-    action: 'auth.login',
-    message: `Login realizado por "${authUser.username}" (${authUser.profileName}).`,
+    action: authUser.passwordChangeRequired ? 'auth.login_password_change_required' : 'auth.login',
+    message: authUser.passwordChangeRequired
+      ? `Login de "${authUser.username}" exige troca obrigatória de senha (${authUser.passwordExpired ? 'senha expirada' : 'primeiro acesso'}).`
+      : `Login realizado por "${authUser.username}" (${authUser.profileName}).`,
   });
 
   res.json({ token, user: authUser });
 });
 
-authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
+authRouter.get('/me', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
   res.json({ user: req.user });
 });
 
-authRouter.post('/logout', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/logout', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
   if (req.authToken) {
     revokeSession(req.authToken);
   }
@@ -208,7 +227,7 @@ authRouter.post('/logout', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
-authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
+authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
   if (!req.user || req.user.id === 'env-super-admin') {
     res.status(400).json({
       error: 'A senha definida via variável de ambiente deve ser alterada no arquivo de ambiente do servidor.',
@@ -218,11 +237,6 @@ authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
 
   const currentPassword = String(req.body?.currentPassword || '');
   const newPassword = String(req.body?.newPassword || '');
-  const pwdError = validatePasswordStrength(newPassword);
-  if (pwdError) {
-    res.status(400).json({ error: pwdError });
-    return;
-  }
 
   const state = stateStore.get();
   const stored = state.panelUsers.find((u) => u.id === req.user!.id);
@@ -231,14 +245,33 @@ authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  if (currentPassword === newPassword) {
+    res.status(400).json({ error: 'A nova senha deve ser diferente da senha atual.' });
+    return;
+  }
+
+  const pwdError = validatePasswordStrength(newPassword, stored.username);
+  if (pwdError) {
+    res.status(400).json({ error: pwdError });
+    return;
+  }
+
+  const now = new Date().toISOString();
   const nextHash = hashPassword(newPassword);
   stateStore.update((draft) => {
     const target = draft.panelUsers.find((u) => u.id === stored.id);
-    if (target) target.passwordHash = nextHash;
+    if (target) {
+      target.passwordHash = nextHash;
+      target.mustChangePassword = false;
+      target.passwordLastChangedAt = now;
+    }
   });
 
   revokeSessionsForUser(stored.id);
   const newToken = createSession(stored.id, false);
+  const refreshed = stateStore.get();
+  const updatedRecord = refreshed.panelUsers.find((u) => u.id === stored.id)!;
+  const authUser = resolveAuthenticatedUser(updatedRecord, refreshed.profiles, refreshed.groups);
 
   logEngine.record({
     source: 'panel',
@@ -246,8 +279,8 @@ authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
     username: stored.username,
     clientIp: req.ip,
     action: 'auth.password_changed',
-    message: `Senha da conta "${stored.username}" atualizada e sessões anteriores revogadas.`,
+    message: `Senha da conta "${stored.username}" atualizada com sucesso (próxima expiração: ${authUser.passwordMaxAgeDays > 0 ? `${authUser.passwordMaxAgeDays} dias` : 'sem expiração'}).`,
   });
 
-  res.json({ ok: true, token: newToken });
+  res.json({ ok: true, token: newToken, user: authUser });
 });

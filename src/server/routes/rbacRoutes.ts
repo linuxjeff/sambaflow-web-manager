@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { PERMISSION_CATALOG } from '../../shared/types.ts';
-import { hashPassword, validatePasswordStrength } from '../auth/password.ts';
+import {
+  DEFAULT_PASSWORD_MAX_AGE_DAYS,
+  hashPassword,
+  sanitizePasswordMaxAgeDays,
+  validatePasswordStrength,
+} from '../auth/password.ts';
 import { resolveAuthenticatedUser, sanitizePermissions } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
@@ -287,11 +292,25 @@ rbacRouter.post('/users', requirePermission('rbac:manage'), (req: AuthedRequest,
     return;
   }
 
-  const pwdErr = validatePasswordStrength(password);
+  const pwdErr = validatePasswordStrength(password, username);
   if (pwdErr) {
     res.status(400).json({ error: pwdErr });
     return;
   }
+
+  let passwordMaxAgeDays = DEFAULT_PASSWORD_MAX_AGE_DAYS;
+  try {
+    passwordMaxAgeDays = sanitizePasswordMaxAgeDays(
+      req.body?.passwordMaxAgeDays,
+      DEFAULT_PASSWORD_MAX_AGE_DAYS
+    );
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Vida útil de senha inválida.' });
+    return;
+  }
+
+  // Padrão obrigatório: exigir troca de senha no primeiro acesso (exceto se o admin desmarcar explicitamente)
+  const mustChangePassword = req.body?.mustChangePassword !== false;
 
   const state = stateStore.get();
   if (state.panelUsers.some((u) => u.username.toLowerCase() === username)) {
@@ -306,6 +325,7 @@ rbacRouter.post('/users', requirePermission('rbac:manage'), (req: AuthedRequest,
   const validGroupIds = groupIds.filter((gid) => state.groups.some((g) => g.id === gid));
   const id = `u-${crypto.randomUUID().slice(0, 8)}`;
   const passwordHash = hashPassword(password);
+  const now = new Date().toISOString();
 
   stateStore.update((draft) => {
     draft.panelUsers.push({
@@ -316,7 +336,10 @@ rbacRouter.post('/users', requirePermission('rbac:manage'), (req: AuthedRequest,
       profileId,
       groupIds: validGroupIds,
       active: true,
-      createdAt: new Date().toISOString(),
+      mustChangePassword,
+      passwordMaxAgeDays,
+      passwordLastChangedAt: now,
+      createdAt: now,
       lastLoginAt: null,
       passwordHash,
     });
@@ -331,7 +354,7 @@ rbacRouter.post('/users', requirePermission('rbac:manage'), (req: AuthedRequest,
     level: 'audit',
     username: req.user?.username,
     action: 'rbac.user_created',
-    message: `Operador "${safeUser.username}" criado com perfil "${safeUser.profileName}".`,
+    message: `Operador "${safeUser.username}" criado (perfil: ${safeUser.profileName}, validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.status(201).json({ user: safeUser });
@@ -355,6 +378,17 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
     : existing.groupIds;
   const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
+  let passwordMaxAgeDays = existing.passwordMaxAgeDays ?? DEFAULT_PASSWORD_MAX_AGE_DAYS;
+  try {
+    passwordMaxAgeDays = sanitizePasswordMaxAgeDays(
+      req.body?.passwordMaxAgeDays,
+      passwordMaxAgeDays
+    );
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Vida útil de senha inválida.' });
+    return;
+  }
+
   if (!state.profiles.some((p) => p.id === profileId)) {
     res.status(400).json({ error: 'Perfil administrativo inválido.' });
     return;
@@ -376,13 +410,23 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
   }
 
   let nextHash = existing.passwordHash;
+  let nextPasswordChangedAt = existing.passwordLastChangedAt || existing.createdAt;
+  let mustChangePassword =
+    typeof req.body?.mustChangePassword === 'boolean'
+      ? req.body.mustChangePassword
+      : Boolean(existing.mustChangePassword);
+
   if (newPassword.length > 0) {
-    const pwdErr = validatePasswordStrength(newPassword);
+    const pwdErr = validatePasswordStrength(newPassword, existing.username);
     if (pwdErr) {
       res.status(400).json({ error: pwdErr });
       return;
     }
     nextHash = hashPassword(newPassword);
+    nextPasswordChangedAt = new Date().toISOString();
+    if (typeof req.body?.mustChangePassword !== 'boolean') {
+      mustChangePassword = true;
+    }
   }
 
   stateStore.update((draft) => {
@@ -393,7 +437,10 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
       target.profileId = profileId;
       target.groupIds = groupIds;
       target.active = active;
+      target.passwordMaxAgeDays = passwordMaxAgeDays;
+      target.mustChangePassword = mustChangePassword;
       target.passwordHash = nextHash;
+      target.passwordLastChangedAt = nextPasswordChangedAt;
     }
   });
 
@@ -410,7 +457,7 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
     level: 'audit',
     username: req.user?.username,
     action: 'rbac.user_updated',
-    message: `Conta "${safeUser.username}" atualizada (perfil: ${safeUser.profileName}, ativo: ${safeUser.active ? 'sim' : 'não'}).`,
+    message: `Conta "${safeUser.username}" atualizada (perfil: ${safeUser.profileName}, validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.json({ user: safeUser });
