@@ -32,10 +32,11 @@ export function LoginView() {
 
     setSubmitting(true);
     try {
+      const cleanUsername = username.trim();
       if (isSetup) {
-        await setupInitialAdmin({ username, fullName, email, password });
+        await setupInitialAdmin({ username: cleanUsername, fullName, email, password });
       } else {
-        await login(username, password);
+        await login(cleanUsername, password);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao autenticar.');

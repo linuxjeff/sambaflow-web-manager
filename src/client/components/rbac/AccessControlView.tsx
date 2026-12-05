@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
   Pencil,
   Plus,
   Trash2,
@@ -18,6 +21,7 @@ import type {
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 import {
+  generateStrongPassword,
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
@@ -53,6 +57,9 @@ export function AccessControlView() {
   const [uFullName, setUFullName] = useState('');
   const [uEmail, setUEmail] = useState('');
   const [uPassword, setUPassword] = useState('');
+  const [uConfirmPassword, setUConfirmPassword] = useState('');
+  const [showUserPassword, setShowUserPassword] = useState(false);
+  const [userModalError, setUserModalError] = useState<string | null>(null);
   const [uProfileId, setUProfileId] = useState('profile-samba-operator');
   const [uGroupIds, setUGroupIds] = useState<string[]>([]);
   const [uActive, setUActive] = useState(true);
@@ -115,6 +122,9 @@ export function AccessControlView() {
     setUFullName('');
     setUEmail('');
     setUPassword('');
+    setUConfirmPassword('');
+    setShowUserPassword(false);
+    setUserModalError(null);
     setUProfileId(data?.profiles[1]?.id || 'profile-super-admin');
     setUGroupIds([]);
     setUActive(true);
@@ -129,6 +139,9 @@ export function AccessControlView() {
     setUFullName(u.fullName);
     setUEmail(u.email);
     setUPassword('');
+    setUConfirmPassword('');
+    setShowUserPassword(false);
+    setUserModalError(null);
     setUProfileId(u.profileId);
     setUGroupIds(u.groupIds);
     setUActive(u.active);
@@ -140,12 +153,18 @@ export function AccessControlView() {
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
-    const targetUsername = editingUser ? editingUser.username : uUsername;
-    if ((!editingUser || uPassword.length > 0) && !isStrongPassword(uPassword, targetUsername)) {
-      setNotice({
-        kind: 'err',
-        text: 'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
-      });
+    setUserModalError(null);
+
+    const targetUsername = (editingUser ? editingUser.username : uUsername).trim().toLowerCase();
+    const needsPassword = !editingUser || uPassword.length > 0;
+    if (needsPassword && !isStrongPassword(uPassword, targetUsername)) {
+      setUserModalError(
+        'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo, sem espaços e sem conter o login).'
+      );
+      return;
+    }
+    if (needsPassword && uPassword !== uConfirmPassword) {
+      setUserModalError('A confirmação de senha não confere com a senha digitada.');
       return;
     }
 
@@ -176,7 +195,7 @@ export function AccessControlView() {
           method: 'POST',
           token,
           body: {
-            username: uUsername,
+            username: targetUsername,
             fullName: uFullName,
             email: uEmail,
             password: uPassword,
@@ -188,7 +207,7 @@ export function AccessControlView() {
         });
         setNotice({
           kind: 'ok',
-          text: `Operador "${uUsername}" criado com política de senha (${
+          text: `Operador "${targetUsername}" criado com política de senha (${
             uPasswordMaxAgeDays === 0 ? 'sem expiração' : `${uPasswordMaxAgeDays} dias`
           }).`,
         });
@@ -196,10 +215,7 @@ export function AccessControlView() {
       setUserModalOpen(false);
       await loadRbac();
     } catch (err) {
-      setNotice({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao salvar operador.',
-      });
+      setUserModalError(err instanceof Error ? err.message : 'Erro ao salvar operador.');
     } finally {
       setSaving(false);
     }
@@ -633,7 +649,21 @@ export function AccessControlView() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <form onSubmit={handleSaveUser} className="p-6 space-y-4">
+            <form
+              onSubmit={handleSaveUser}
+              autoComplete="off"
+              className="p-6 space-y-4 max-h-[80vh] overflow-y-auto"
+            >
+              {userModalError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{userModalError}</span>
+                </div>
+              )}
+
               {!editingUser && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -641,6 +671,10 @@ export function AccessControlView() {
                   </label>
                   <input
                     type="text"
+                    name="rbac_new_username"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     required
                     value={uUsername}
                     onChange={(e) => setUUsername(e.target.value)}
@@ -657,6 +691,8 @@ export function AccessControlView() {
                   </label>
                   <input
                     type="text"
+                    name="rbac_fullname"
+                    autoComplete="off"
                     required
                     value={uFullName}
                     onChange={(e) => setUFullName(e.target.value)}
@@ -669,6 +705,8 @@ export function AccessControlView() {
                   </label>
                   <input
                     type="email"
+                    name="rbac_email"
+                    autoComplete="off"
                     required
                     value={uEmail}
                     onChange={(e) => setUEmail(e.target.value)}
@@ -677,27 +715,75 @@ export function AccessControlView() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {editingUser
-                    ? 'Redefinir senha temporária (opcional)'
-                    : 'Senha inicial forte (mín. 8 caracteres)'}
-                </label>
-                <input
-                  type="password"
-                  required={!editingUser}
-                  minLength={editingUser ? 0 : 8}
-                  value={uPassword}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    if (editingUser && uPassword.length === 0 && next.length > 0) {
-                      setUMustChangePassword(true);
-                    }
-                    setUPassword(next);
-                  }}
-                  placeholder={editingUser ? 'Deixe vazio para manter a senha atual' : 'Senha forte inicial'}
-                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                />
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {editingUser
+                      ? 'Redefinir senha temporária (opcional)'
+                      : 'Senha inicial forte (mín. 8 caracteres)'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const generated = generateStrongPassword(12);
+                      setUPassword(generated);
+                      setUConfirmPassword(generated);
+                      setShowUserPassword(true);
+                      if (editingUser) setUMustChangePassword(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    Gerar senha forte
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="relative">
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      name="rbac_new_password"
+                      autoComplete="new-password"
+                      required={!editingUser}
+                      minLength={editingUser ? 0 : 8}
+                      value={uPassword}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        if (editingUser && uPassword.length === 0 && next.length > 0) {
+                          setUMustChangePassword(true);
+                        }
+                        setUPassword(next);
+                      }}
+                      placeholder={
+                        editingUser ? 'Deixe vazio para manter a atual' : 'Senha forte inicial'
+                      }
+                      className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 pr-10 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowUserPassword((v) => !v)}
+                      aria-label={showUserPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      className="absolute inset-y-0 right-0 flex items-center px-2.5 text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      {showUserPassword ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+                  <div>
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      name="rbac_confirm_password"
+                      autoComplete="new-password"
+                      required={!editingUser || uPassword.length > 0}
+                      value={uConfirmPassword}
+                      onChange={(e) => setUConfirmPassword(e.target.value)}
+                      placeholder="Confirmar senha"
+                      className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
                 {(!editingUser || uPassword.length > 0) && (
                   <PasswordStrengthChecklist
                     password={uPassword}

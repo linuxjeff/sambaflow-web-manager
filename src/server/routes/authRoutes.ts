@@ -170,14 +170,28 @@ authRouter.post('/login', (req, res) => {
   }
 
   const stored = state.panelUsers.find((u) => u.username.toLowerCase() === username);
-  if (!stored || !stored.active || !verifyPassword(password, stored.passwordHash)) {
+  const passwordValid = stored ? verifyPassword(password, stored.passwordHash) : false;
+  if (!stored || !stored.active || !passwordValid) {
+    let reason = 'usuário não cadastrado para acesso Web';
+    if (!stored) {
+      const existsInSamba = state.sambaUsers.some((u) => u.username.toLowerCase() === username);
+      if (existsInSamba) {
+        reason =
+          'conta existe apenas no Samba sem acesso Web habilitado (ative em Usuários e Permissões)';
+      }
+    } else if (!stored.active) {
+      reason = 'conta Web desativada';
+    } else {
+      reason = 'senha incorreta';
+    }
+
     logEngine.record({
       source: 'panel',
       level: 'warn',
       username,
       clientIp: req.ip,
       action: 'auth.login_failed',
-      message: `Tentativa de autenticação recusada para usuário "${username}".`,
+      message: `Tentativa de autenticação recusada para usuário "${username}" (${reason}).`,
     });
     res.status(401).json({ error: 'Credenciais inválidas ou conta desativada.' });
     return;
@@ -264,6 +278,13 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: Authed
       target.passwordHash = nextHash;
       target.mustChangePassword = false;
       target.passwordLastChangedAt = now;
+    }
+    const matchingSamba = draft.sambaUsers.find(
+      (su) => su.username.toLowerCase() === stored.username.toLowerCase()
+    );
+    if (matchingSamba) {
+      matchingSamba.mustChangePassword = false;
+      matchingSamba.passwordLastSet = now;
     }
   });
 

@@ -441,6 +441,17 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
       target.mustChangePassword = mustChangePassword;
       target.passwordHash = nextHash;
       target.passwordLastChangedAt = nextPasswordChangedAt;
+
+      const matchingSamba = draft.sambaUsers.find(
+        (su) => su.username.toLowerCase() === target.username.toLowerCase()
+      );
+      if (matchingSamba) {
+        matchingSamba.passwordMaxAgeDays = passwordMaxAgeDays;
+        matchingSamba.mustChangePassword = mustChangePassword;
+        if (newPassword.length > 0) {
+          matchingSamba.passwordLastSet = nextPasswordChangedAt;
+        }
+      }
     }
   });
 

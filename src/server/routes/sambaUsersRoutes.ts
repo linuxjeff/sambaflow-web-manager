@@ -68,7 +68,7 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
   const state = stateStore.get();
   const webAccessUsernames = state.panelUsers
     .filter((u) => u.active)
-    .map((u) => u.username);
+    .map((u) => u.username.toLowerCase());
 
   res.json({
     users: state.sambaUsers,
@@ -160,23 +160,36 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
       smbConfChanged = true;
     }
 
-    if (enableWebAccess && !draft.panelUsers.some((u) => u.username === username)) {
-      draft.panelUsers.push({
-        id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-        username,
-        fullName,
-        email: `${username}@sambaguard.local`,
-        passwordHash: hashPassword(password),
-        profileId: 'profile-web-files',
-        groupIds: [],
-        active: true,
-        mustChangePassword,
-        passwordMaxAgeDays,
-        passwordLastChangedAt: now,
-        createdAt: now,
-        lastLoginAt: null,
-      });
-      webAccountLinked = true;
+    if (enableWebAccess) {
+      const existingPanel = draft.panelUsers.find(
+        (u) => u.username.toLowerCase() === username
+      );
+      if (!existingPanel) {
+        draft.panelUsers.push({
+          id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+          username,
+          fullName,
+          email: `${username}@sambaguard.local`,
+          passwordHash: hashPassword(password),
+          profileId: 'profile-web-files',
+          groupIds: [],
+          active: true,
+          mustChangePassword,
+          passwordMaxAgeDays,
+          passwordLastChangedAt: now,
+          createdAt: now,
+          lastLoginAt: null,
+        });
+        webAccountLinked = true;
+      } else if (existingPanel.profileId === 'profile-web-files') {
+        existingPanel.fullName = fullName;
+        existingPanel.passwordHash = hashPassword(password);
+        existingPanel.active = true;
+        existingPanel.mustChangePassword = mustChangePassword;
+        existingPanel.passwordMaxAgeDays = passwordMaxAgeDays;
+        existingPanel.passwordLastChangedAt = now;
+        webAccountLinked = true;
+      }
     }
   });
 
@@ -249,7 +262,10 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
   }
 
   // If enabling web access for the first time on an existing user without a panel account, require a password
-  const existingPanelUser = state.panelUsers.find((u) => u.username === existing.username);
+  const targetLower = existing.username.toLowerCase();
+  const existingPanelUser = state.panelUsers.find(
+    (u) => u.username.toLowerCase() === targetLower
+  );
   if (enableWebAccess === true && !existingPanelUser && newPassword.length === 0) {
     res.status(400).json({
       error: 'Informe uma senha forte para ativar o acesso Web desta conta pela primeira vez.',
@@ -260,6 +276,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
   let smbConfChanged = false;
   let revokedPanelUserId: string | null = null;
   const now = new Date().toISOString();
+  const callerCanManageRbac = Boolean(req.user?.effectivePermissions.includes('rbac:manage'));
 
   stateStore.update((draft) => {
     const target = draft.sambaUsers.find((u) => u.id === id);
@@ -290,7 +307,9 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     }
 
     // Sync linked Web Files portal user (never downgrade non-web-files admin/operator accounts)
-    const linkedPanel = draft.panelUsers.find((u) => u.username === target.username);
+    const linkedPanel = draft.panelUsers.find(
+      (u) => u.username.toLowerCase() === target.username.toLowerCase()
+    );
     if (linkedPanel && linkedPanel.profileId === 'profile-web-files') {
       linkedPanel.fullName = target.fullName;
       linkedPanel.passwordMaxAgeDays = passwordMaxAgeDays;
@@ -308,12 +327,24 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
       if (!linkedPanel.active) {
         revokedPanelUserId = linkedPanel.id;
       }
+    } else if (
+      linkedPanel &&
+      callerCanManageRbac &&
+      linkedPanel.profileId !== 'profile-super-admin' &&
+      newPassword.length > 0
+    ) {
+      // Allow RBAC administrators to sync a reset password for operator/auditor accounts too
+      linkedPanel.passwordHash = hashPassword(newPassword);
+      linkedPanel.passwordLastChangedAt = now;
+      linkedPanel.mustChangePassword = mustChangePassword;
+      linkedPanel.passwordMaxAgeDays = passwordMaxAgeDays;
+      revokedPanelUserId = linkedPanel.id;
     } else if (!linkedPanel && enableWebAccess === true && newPassword.length > 0) {
       draft.panelUsers.push({
         id: `usr-${crypto.randomUUID().slice(0, 8)}`,
-        username: target.username,
+        username: target.username.toLowerCase(),
         fullName: target.fullName,
-        email: `${target.username}@sambaguard.local`,
+        email: `${target.username.toLowerCase()}@sambaguard.local`,
         passwordHash: hashPassword(newPassword),
         profileId: 'profile-web-files',
         groupIds: [],
@@ -369,7 +400,9 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
       share.adminUsers = share.adminUsers.filter((u) => u !== existing.username);
     }
     const linkedWebUser = draft.panelUsers.find(
-      (u) => u.username === existing.username && u.profileId === 'profile-web-files'
+      (u) =>
+        u.username.toLowerCase() === existing.username.toLowerCase() &&
+        u.profileId === 'profile-web-files'
     );
     if (linkedWebUser) {
       removedWebUserId = linkedWebUser.id;

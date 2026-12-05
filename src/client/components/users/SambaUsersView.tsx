@@ -4,6 +4,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eye,
+  EyeOff,
+  KeyRound,
   Plus,
   Trash2,
   UserPlus,
@@ -14,6 +17,7 @@ import type { SambaGroup, SambaShare, SambaUserAccount } from '../../../shared/t
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 import {
+  generateStrongPassword,
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
@@ -144,6 +148,9 @@ export function SambaUsersView() {
   const [uUsername, setUUsername] = useState('');
   const [uFullName, setUFullName] = useState('');
   const [uPassword, setUPassword] = useState('');
+  const [uConfirmPassword, setUConfirmPassword] = useState('');
+  const [showUserPassword, setShowUserPassword] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [uGroups, setUGroups] = useState<string[]>(['colaboradores']);
   const [uEnabled, setUEnabled] = useState(true);
   const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
@@ -195,6 +202,9 @@ export function SambaUsersView() {
     setUUsername('');
     setUFullName('');
     setUPassword('');
+    setUConfirmPassword('');
+    setShowUserPassword(false);
+    setModalError(null);
     setUGroups([groups[0]?.name || 'colaboradores']);
     setUEnabled(true);
     setUPasswordMaxAgeDays(30);
@@ -215,11 +225,14 @@ export function SambaUsersView() {
     setUUsername(u.username);
     setUFullName(u.fullName);
     setUPassword('');
+    setUConfirmPassword('');
+    setShowUserPassword(false);
+    setModalError(null);
     setUGroups(u.groups);
     setUEnabled(u.enabled);
     setUPasswordMaxAgeDays(u.passwordMaxAgeDays ?? 30);
     setUMustChangePassword(u.mustChangePassword ?? false);
-    setUEnableWebAccess(webAccessUsernames.includes(u.username));
+    setUEnableWebAccess(webAccessUsernames.includes(u.username.toLowerCase()));
     const currentAccess: Record<string, SimpleShareAccess> = {};
     for (const s of shares) {
       currentAccess[s.id] = resolveDirectUserShareLevel(s, u.username);
@@ -229,15 +242,29 @@ export function SambaUsersView() {
     setUserModalOpen(true);
   };
 
+  const requiresPasswordForWebActivation = Boolean(
+    editingUser &&
+      uEnableWebAccess &&
+      !webAccessUsernames.includes(editingUser.username.toLowerCase())
+  );
+
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
-    const targetUsername = editingUser ? editingUser.username : uUsername;
-    if ((!editingUser || uPassword.length > 0) && !isStrongPassword(uPassword, targetUsername)) {
-      setNotice({
-        kind: 'err',
-        text: 'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo).',
-      });
+    setModalError(null);
+
+    const targetUsername = (editingUser ? editingUser.username : uUsername).trim().toLowerCase();
+    const needsPassword = !editingUser || requiresPasswordForWebActivation || uPassword.length > 0;
+
+    if (needsPassword && !isStrongPassword(uPassword, targetUsername)) {
+      setModalError(
+        'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo, sem espaços e sem conter o login).'
+      );
+      return;
+    }
+
+    if (needsPassword && uPassword !== uConfirmPassword) {
+      setModalError('A confirmação de senha não confere com a senha digitada.');
       return;
     }
 
@@ -265,7 +292,7 @@ export function SambaUsersView() {
           method: 'POST',
           token,
           body: {
-            username: uUsername,
+            username: targetUsername,
             fullName: uFullName,
             password: uPassword,
             primaryGroup: uGroups[0] || 'colaboradores',
@@ -278,7 +305,7 @@ export function SambaUsersView() {
         });
         setNotice({
           kind: 'ok',
-          text: `Usuário "${uUsername}" criado${
+          text: `Usuário "${targetUsername}" criado${
             uEnableWebAccess ? ' com acesso via Web e SMB' : ' (somente SMB)'
           }.`,
         });
@@ -286,10 +313,7 @@ export function SambaUsersView() {
       setUserModalOpen(false);
       await loadAll();
     } catch (err) {
-      setNotice({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao salvar usuário.',
-      });
+      setModalError(err instanceof Error ? err.message : 'Erro ao salvar usuário.');
     } finally {
       setSaving(false);
     }
@@ -487,7 +511,7 @@ export function SambaUsersView() {
               ) : (
                 users.map((u) => {
                   const pwdStatus = computeSambaPasswordStatus(u);
-                  const hasWeb = webAccessUsernames.includes(u.username);
+                  const hasWeb = webAccessUsernames.includes(u.username.toLowerCase());
                   const shareNames = getUserAccessibleShareNames(u, shares);
                   return (
                     <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
@@ -738,7 +762,21 @@ export function SambaUsersView() {
               </button>
             </div>
 
-            <form onSubmit={handleSaveUser} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+            <form
+              onSubmit={handleSaveUser}
+              autoComplete="off"
+              className="p-6 space-y-5 max-h-[80vh] overflow-y-auto"
+            >
+              {modalError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
               {/* Step 1: Identity & Password */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -747,6 +785,8 @@ export function SambaUsersView() {
                   </label>
                   <input
                     type="text"
+                    name="samba_fullname"
+                    autoComplete="off"
                     required
                     value={uFullName}
                     onChange={(e) => {
@@ -767,6 +807,10 @@ export function SambaUsersView() {
                   </label>
                   <input
                     type="text"
+                    name="samba_login_new"
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     required
                     disabled={Boolean(editingUser)}
                     value={uUsername}
@@ -780,28 +824,90 @@ export function SambaUsersView() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {editingUser
-                    ? 'Redefinir senha (deixe vazio para manter a atual)'
-                    : 'Senha inicial forte (mín. 8 caracteres)'}
-                </label>
-                <input
-                  type="password"
-                  required={!editingUser}
-                  minLength={editingUser ? 0 : 8}
-                  value={uPassword}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    if (editingUser && uPassword.length === 0 && next.length > 0) {
-                      setUMustChangePassword(true);
-                    }
-                    setUPassword(next);
-                  }}
-                  placeholder={editingUser ? 'Opcional' : 'Digite uma senha forte'}
-                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                />
-                {(!editingUser || uPassword.length > 0) && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {editingUser
+                      ? requiresPasswordForWebActivation
+                        ? 'Defina uma senha forte para ativar o acesso Web'
+                        : 'Redefinir senha (deixe vazio para manter a atual)'
+                      : 'Senha inicial forte (mín. 8 caracteres)'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const generated = generateStrongPassword(12);
+                      setUPassword(generated);
+                      setUConfirmPassword(generated);
+                      setShowUserPassword(true);
+                      if (editingUser) setUMustChangePassword(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    Gerar senha forte
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="relative">
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      name="samba_new_password"
+                      autoComplete="new-password"
+                      required={!editingUser || requiresPasswordForWebActivation}
+                      minLength={!editingUser || requiresPasswordForWebActivation ? 8 : 0}
+                      value={uPassword}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        if (editingUser && uPassword.length === 0 && next.length > 0) {
+                          setUMustChangePassword(true);
+                        }
+                        setUPassword(next);
+                      }}
+                      placeholder={
+                        editingUser && !requiresPasswordForWebActivation
+                          ? 'Opcional'
+                          : 'Digite uma senha forte'
+                      }
+                      className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 pr-10 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowUserPassword((v) => !v)}
+                      aria-label={showUserPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      className="absolute inset-y-0 right-0 flex items-center px-2.5 text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      {showUserPassword ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div>
+                    <input
+                      type={showUserPassword ? 'text' : 'password'}
+                      name="samba_confirm_password"
+                      autoComplete="new-password"
+                      required={!editingUser || requiresPasswordForWebActivation || uPassword.length > 0}
+                      value={uConfirmPassword}
+                      onChange={(e) => setUConfirmPassword(e.target.value)}
+                      placeholder="Confirmar senha"
+                      className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+
+                {requiresPasswordForWebActivation && uPassword.length === 0 && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                    Esta conta existia apenas no Samba. Informe uma senha forte para liberar o login
+                    em Arquivos Web.
+                  </p>
+                )}
+
+                {(!editingUser || requiresPasswordForWebActivation || uPassword.length > 0) && (
                   <PasswordStrengthChecklist
                     password={uPassword}
                     username={editingUser ? editingUser.username : uUsername}
