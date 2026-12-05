@@ -23,10 +23,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: TypeScript typecheck
         run: npm run lint
@@ -83,7 +87,7 @@ jobs:
           id sambaguard
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
-          test -f /lib/systemd/system/sambaguard-web.service
+          test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V
@@ -111,7 +115,7 @@ jobs:
           id sambaguard
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
-          test -f /lib/systemd/system/sambaguard-web.service
+          test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V

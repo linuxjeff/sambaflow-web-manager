@@ -10,7 +10,7 @@ case "$1" in
 
     if ! id -u sambaguard >/dev/null 2>&1; then
       adduser --system --group --no-create-home --home /var/lib/sambaguard \
-        --shell /usr/sbin/nologin --gecos "SambaGuard Web Service" sambaguard
+        --shell /usr/sbin/nologin --comment "SambaGuard Web Service" sambaguard
     fi
 
     usermod -aG sambashare sambaguard || true
