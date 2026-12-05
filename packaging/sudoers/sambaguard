@@ -1,0 +1,15 @@
+# Politica sudoers de privilegio minimo para o servico sambaguard-web
+Defaults:sambaguard !requiretty
+
+sambaguard ALL=(root) NOPASSWD: \
+  /usr/bin/systemctl reload smbd, \
+  /usr/bin/systemctl restart smbd, \
+  /usr/bin/systemctl start smbd, \
+  /usr/bin/systemctl stop smbd, \
+  /usr/bin/systemctl reload nmbd, \
+  /usr/bin/systemctl restart nmbd, \
+  /usr/bin/systemctl start nmbd, \
+  /usr/bin/systemctl stop nmbd, \
+  /usr/bin/testparm -s /etc/samba/smb.conf, \
+  /usr/bin/pdbedit, \
+  /usr/bin/smbpasswd

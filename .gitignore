@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+data/
+dist-deb/
+*.deb
+*.sha256
+server.cjs
+.DS_Store
+*.log
+.env*
+!.env.example

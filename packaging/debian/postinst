@@ -1,0 +1,87 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    # 1. Criar grupo sambashare (caso ainda nao exista) e usuario dedicado sambaguard
+    if ! getent group sambashare >/dev/null 2>&1; then
+      addgroup --system sambashare
+    fi
+
+    if ! id -u sambaguard >/dev/null 2>&1; then
+      adduser --system --group --no-create-home --home /var/lib/sambaguard \
+        --shell /usr/sbin/nologin --gecos "SambaGuard Web Service" sambaguard
+    fi
+
+    usermod -aG sambashare sambaguard || true
+    if getent group adm >/dev/null 2>&1; then
+      usermod -aG adm sambaguard || true
+    fi
+
+    # 2. Preparar diretorios de estado, configuracao, logs e raiz de compartilhamentos
+    install -d -o sambaguard -g sambaguard -m 0750 /var/lib/sambaguard
+    install -d -o root -g sambaguard -m 0750 /etc/sambaguard
+    install -d -o root -g sambashare -m 2775 /srv/samba
+    install -d -o root -g adm -m 0755 /var/log/samba
+
+    # 3. Backup inicial do smb.conf e ACL minima para gravacao atomica sem root
+    if [ -f /etc/samba/smb.conf ] && [ ! -f /etc/samba/smb.conf.pre-sambaguard.bak ]; then
+      cp -p /etc/samba/smb.conf /etc/samba/smb.conf.pre-sambaguard.bak
+    fi
+    if command -v setfacl >/dev/null 2>&1; then
+      setfacl -m u:sambaguard:rwx /etc/samba || true
+      if [ -f /etc/samba/smb.conf ]; then
+        setfacl -m u:sambaguard:rw /etc/samba/smb.conf || true
+      fi
+      setfacl -m u:sambaguard:rwx /var/log/samba || true
+      setfacl -m u:sambaguard:rwx /srv/samba || true
+    fi
+
+    # 4. Garantir arquivo de ambiente com SESSION_SECRET criptografico unico
+    ENV_FILE="/etc/sambaguard/sambaguard.env"
+    if [ ! -f "$ENV_FILE" ]; then
+      cp /usr/share/sambaguard-web/sambaguard.env.default "$ENV_FILE"
+    fi
+    if ! grep -q '^SESSION_SECRET=.\+' "$ENV_FILE"; then
+      GENERATED_SECRET="$(openssl rand -hex 32)"
+      if grep -q '^SESSION_SECRET=' "$ENV_FILE"; then
+        sed -i "s|^SESSION_SECRET=.*|SESSION_SECRET=${GENERATED_SECRET}|" "$ENV_FILE"
+      else
+        printf '\nSESSION_SECRET=%s\n' "$GENERATED_SECRET" >> "$ENV_FILE"
+      fi
+    fi
+    chown sambaguard:sambaguard "$ENV_FILE"
+    chmod 0600 "$ENV_FILE"
+
+    # 5. Validar politica sudoers minima
+    if [ -f /etc/sudoers.d/sambaguard ]; then
+      chown root:root /etc/sudoers.d/sambaguard
+      chmod 0440 /etc/sudoers.d/sambaguard
+      if command -v visudo >/dev/null 2>&1; then
+        visudo -cf /etc/sudoers.d/sambaguard >/dev/null
+      fi
+    fi
+
+    # 6. Habilitar e iniciar servicos Samba e SambaGuard via systemd
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload || true
+      systemctl enable smbd.service nmbd.service sambaguard-web.service || true
+      systemctl restart smbd.service || systemctl start smbd.service || true
+      systemctl restart nmbd.service || systemctl start nmbd.service || true
+      systemctl restart sambaguard-web.service || true
+    elif command -v systemctl >/dev/null 2>&1; then
+      # Em ambientes chroot/container (ex.: CI), apenas habilita a unidade
+      systemctl enable sambaguard-web.service >/dev/null 2>&1 || true
+    fi
+
+    # 7. Integracao opcional com UFW caso o firewall ja esteja ativo
+    if command -v ufw >/dev/null 2>&1; then
+      if ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow Samba >/dev/null 2>&1 || true
+        ufw allow 3000/tcp comment "SambaGuard Web" >/dev/null 2>&1 || true
+      fi
+    fi
+    ;;
+esac
+
+exit 0

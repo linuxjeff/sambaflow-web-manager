@@ -1,0 +1,6 @@
+{
+  "name": "SambaGuard",
+  "description": "Painel web modular para administração do Samba no Debian 13 e Ubuntu 26.04, com gerenciamento de compartilhamentos, diretórios, permissões, RBAC e monitoramento de logs em tempo real.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

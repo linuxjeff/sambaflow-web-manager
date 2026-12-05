@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  purge)
+    # Remove apenas dados internos do painel; preserva /srv/samba e /etc/samba/smb.conf
+    rm -rf /var/lib/sambaguard /etc/sambaguard
+    if id -u sambaguard >/dev/null 2>&1; then
+      deluser --system sambaguard >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload || true
+fi
+
+exit 0

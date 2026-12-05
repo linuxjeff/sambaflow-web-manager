@@ -1,0 +1,137 @@
+name: Build & Verify Debian Package (.deb)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build sambaguard-web (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Resolve package version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "deb_version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            BASE_VER="$(node -p "require('./package.json').version")"
+            echo "deb_version=${BASE_VER}+git.${GITHUB_RUN_NUMBER}.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build .deb package
+        env:
+          DEB_VERSION: ${{ steps.version.outputs.deb_version }}
+        run: bash scripts/build-deb.sh
+
+      - name: Inspect package contents
+        run: |
+          dpkg-deb --contents dist-deb/*.deb
+          cat dist-deb/*.sha256
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sambaguard-web-deb
+          path: |
+            dist-deb/*.deb
+            dist-deb/*.sha256
+          retention-days: 30
+
+  verify-debian-13:
+    name: Verify APT Install on Debian 13 (Trixie)
+    needs: build-deb
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    steps:
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sambaguard-web-deb
+          path: ./pkg
+
+      - name: Install package and resolve all APT dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./pkg/*.deb
+          dpkg -s sambaguard-web
+          id sambaguard
+          test -s /etc/sambaguard/sambaguard.env
+          grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
+          test -f /lib/systemd/system/sambaguard-web.service
+          test -f /etc/sudoers.d/sambaguard
+          node --check /opt/sambaguard-web/dist/server.mjs
+          smbd -V
+
+  verify-ubuntu-2604:
+    name: Verify APT Install on Ubuntu 26.04 LTS (Resolute)
+    needs: build-deb
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sambaguard-web-deb
+          path: ./pkg
+
+      - name: Install package and resolve all APT dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./pkg/*.deb
+          dpkg -s sambaguard-web
+          id sambaguard
+          test -s /etc/sambaguard/sambaguard.env
+          grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
+          test -f /lib/systemd/system/sambaguard-web.service
+          test -f /etc/sudoers.d/sambaguard
+          node --check /opt/sambaguard-web/dist/server.mjs
+          smbd -V
+
+  publish-release:
+    name: Publish GitHub Release (.deb)
+    needs: [build-deb, verify-debian-13, verify-ubuntu-2604]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sambaguard-web-deb
+          path: ./dist-deb
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-deb/*.deb
+            dist-deb/*.sha256

@@ -1,0 +1,48 @@
+import type {
+  AccessGroup,
+  AdminProfile,
+  AuthenticatedUser,
+  PermissionKey,
+} from '../../shared/types.ts';
+import type { StoredPanelUser } from '../db/store.ts';
+import { PERMISSION_CATALOG } from '../../shared/types.ts';
+
+const VALID_PERMISSIONS = new Set<string>(PERMISSION_CATALOG.map((p) => p.key));
+
+export function sanitizePermissions(input: unknown): PermissionKey[] {
+  if (!Array.isArray(input)) return [];
+  const unique = new Set<PermissionKey>();
+  for (const item of input) {
+    if (typeof item === 'string' && VALID_PERMISSIONS.has(item)) {
+      unique.add(item as PermissionKey);
+    }
+  }
+  return Array.from(unique);
+}
+
+export function resolveAuthenticatedUser(
+  user: StoredPanelUser,
+  profiles: AdminProfile[],
+  groups: AccessGroup[]
+): AuthenticatedUser {
+  const profile = profiles.find((p) => p.id === user.profileId);
+  const assignedGroups = groups.filter((g) => user.groupIds.includes(g.id));
+
+  const permSet = new Set<PermissionKey>();
+  if (profile) {
+    for (const p of profile.permissions) permSet.add(p);
+  }
+  for (const g of assignedGroups) {
+    for (const p of g.permissions) permSet.add(p);
+  }
+
+  const { passwordHash: _omitted, ...safeUser } = user;
+  void _omitted;
+
+  return {
+    ...safeUser,
+    profileName: profile?.name ?? 'Perfil personalizado',
+    groupNames: assignedGroups.map((g) => g.name),
+    effectivePermissions: Array.from(permSet),
+  };
+}

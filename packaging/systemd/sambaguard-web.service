@@ -1,0 +1,28 @@
+[Unit]
+Description=SambaGuard Web Administration Daemon
+Documentation=https://github.com/sambaguard/sambaguard-web
+After=network-online.target smbd.service nmbd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sambaguard
+Group=sambaguard
+WorkingDirectory=/opt/sambaguard-web
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/sambaguard/sambaguard.env
+ExecStart=/usr/bin/node /opt/sambaguard-web/dist/server.mjs
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Hardening compativel com Debian 13 e Ubuntu 26.04
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target

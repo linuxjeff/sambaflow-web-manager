@@ -1,0 +1,249 @@
+/**
+ * Shared domain types for SambaGuard Web Manager.
+ * Used across both Express backend modules and React frontend views.
+ */
+
+export type PermissionKey =
+  | 'shares:read'
+  | 'shares:write'
+  | 'shares:delete'
+  | 'directories:browse'
+  | 'directories:write'
+  | 'users:read'
+  | 'users:write'
+  | 'permissions:manage'
+  | 'logs:read'
+  | 'service:control'
+  | 'rbac:manage'
+  | 'config:export';
+
+export interface PermissionMeta {
+  key: PermissionKey;
+  label: string;
+  category: 'Compartilhamentos' | 'Diretórios' | 'Usuários Samba' | 'Logs e Serviço' | 'Administração';
+  description: string;
+}
+
+export const PERMISSION_CATALOG: PermissionMeta[] = [
+  {
+    key: 'shares:read',
+    label: 'Visualizar compartilhamentos',
+    category: 'Compartilhamentos',
+    description: 'Listar compartilhamentos SMB, regras de acesso e inspecionar smb.conf.',
+  },
+  {
+    key: 'shares:write',
+    label: 'Criar e editar compartilhamentos',
+    category: 'Compartilhamentos',
+    description: 'Adicionar, alterar parâmetros e aplicar configurações em smb.conf.',
+  },
+  {
+    key: 'shares:delete',
+    label: 'Remover compartilhamentos',
+    category: 'Compartilhamentos',
+    description: 'Excluir seções de compartilhamento do arquivo smb.conf.',
+  },
+  {
+    key: 'directories:browse',
+    label: 'Explorar diretórios Linux',
+    category: 'Diretórios',
+    description: 'Navegar pelos diretórios permitidos sob a raiz de compartilhamentos.',
+  },
+  {
+    key: 'directories:write',
+    label: 'Criar pastas e editar POSIX/ACL',
+    category: 'Diretórios',
+    description: 'Criar subdiretórios e alterar modo octal, proprietário e grupo Linux.',
+  },
+  {
+    key: 'users:read',
+    label: 'Visualizar usuários e grupos Samba',
+    category: 'Usuários Samba',
+    description: 'Consultar contas Samba cadastradas e grupos associados.',
+  },
+  {
+    key: 'users:write',
+    label: 'Gerenciar usuários e grupos Samba',
+    category: 'Usuários Samba',
+    description: 'Criar, habilitar, desabilitar contas Samba e definir senhas SMB.',
+  },
+  {
+    key: 'permissions:manage',
+    label: 'Editar matriz de permissões SMB',
+    category: 'Usuários Samba',
+    description: 'Alterar listas valid users, write list, read list e admin users por pasta.',
+  },
+  {
+    key: 'logs:read',
+    label: 'Monitorar logs em tempo real',
+    category: 'Logs e Serviço',
+    description: 'Acompanhar stream ao vivo de smbd/nmbd/auditoria e exportar registros.',
+  },
+  {
+    key: 'service:control',
+    label: 'Controlar daemons Samba',
+    category: 'Logs e Serviço',
+    description: 'Executar validação testparm, recarregar e reiniciar smbd/nmbd.',
+  },
+  {
+    key: 'rbac:manage',
+    label: 'Administrar acesso ao painel',
+    category: 'Administração',
+    description: 'Gerenciar contas do painel, perfis administrativos e grupos de permissão.',
+  },
+  {
+    key: 'config:export',
+    label: 'Exportar configurações e pacotes',
+    category: 'Administração',
+    description: 'Baixar smb.conf, revisar manifesto Debian (.deb) e configuração systemd.',
+  },
+];
+
+export interface AdminProfile {
+  id: string;
+  name: string;
+  description: string;
+  permissions: PermissionKey[];
+  isSystem?: boolean;
+  createdAt: string;
+}
+
+export interface AccessGroup {
+  id: string;
+  name: string;
+  description: string;
+  permissions: PermissionKey[];
+  createdAt: string;
+}
+
+export interface PanelUser {
+  id: string;
+  username: string;
+  fullName: string;
+  email: string;
+  profileId: string;
+  groupIds: string[];
+  active: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface AuthenticatedUser extends PanelUser {
+  profileName: string;
+  groupNames: string[];
+  effectivePermissions: PermissionKey[];
+}
+
+export interface SambaGlobalConfig {
+  workgroup: string;
+  serverString: string;
+  serverRole: string;
+  minProtocol: string;
+  maxProtocol: string;
+  logLevel: number;
+  maxLogSize: number;
+  mapToGuest: string;
+  usershareAllowGuests: boolean;
+}
+
+export interface SambaShare {
+  id: string;
+  name: string;
+  path: string;
+  comment: string;
+  browseable: boolean;
+  readOnly: boolean;
+  guestOk: boolean;
+  validUsers: string[];
+  writeList: string[];
+  readList: string[];
+  adminUsers: string[];
+  createMask: string;
+  directoryMask: string;
+  forceGroup: string;
+  inheritAcls: boolean;
+  vfsObjects: string[];
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface SambaUserAccount {
+  id: string;
+  username: string;
+  fullName: string;
+  unixUid: number;
+  primaryGroup: string;
+  groups: string[];
+  enabled: boolean;
+  homeDir: string;
+  createdAt: string;
+  passwordLastSet: string;
+}
+
+export interface SambaGroup {
+  id: string;
+  name: string;
+  gid: number;
+  description: string;
+  members: string[];
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  relativePath: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  modeOctal: string;
+  modeSymbolic: string;
+  owner: string;
+  group: string;
+  modifiedAt: string;
+  linkedShares: string[];
+}
+
+export type LogLevel = 'info' | 'warn' | 'error' | 'audit';
+export type LogSource = 'smbd' | 'nmbd' | 'audit' | 'systemd' | 'panel';
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  source: LogSource;
+  level: LogLevel;
+  clientIp?: string;
+  username?: string;
+  share?: string;
+  action: string;
+  message: string;
+}
+
+export interface ServiceStatus {
+  name: 'smbd' | 'nmbd' | 'sambaguard-web';
+  active: boolean;
+  state: 'active' | 'reloading' | 'stopped';
+  pid: number;
+  uptimeSeconds: number;
+  memoryMb: number;
+}
+
+export interface SystemOverview {
+  mode: 'system' | 'sandbox';
+  hostname: string;
+  osPrettyName: string;
+  kernel: string;
+  arch: string;
+  sambaVersion: string;
+  smbConfPath: string;
+  shareRootPath: string;
+  logDirPath: string;
+  uptimeSeconds: number;
+  services: ServiceStatus[];
+  counts: {
+    shares: number;
+    activeShares: number;
+    sambaUsers: number;
+    sambaGroups: number;
+    panelUsers: number;
+    activeSessions: number;
+  };
+}

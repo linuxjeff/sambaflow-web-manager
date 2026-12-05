@@ -1,0 +1,828 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Pencil,
+  Plus,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import type {
+  AccessGroup,
+  AdminProfile,
+  AuthenticatedUser,
+  PermissionKey,
+  PermissionMeta,
+} from '../../../shared/types';
+import { useAuth } from '../../context/AuthContext';
+import { apiRequest } from '../../services/api';
+
+interface RbacOverviewResponse {
+  catalog: PermissionMeta[];
+  profiles: AdminProfile[];
+  groups: AccessGroup[];
+  users: AuthenticatedUser[];
+}
+
+export function AccessControlView() {
+  const { token, user: currentUser, refreshUser } = useAuth();
+  const [tab, setTab] = useState<'users' | 'profiles' | 'groups'>('users');
+  const [data, setData] = useState<RbacOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Panel user modal
+  const [userModalOpen, setUserModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<AuthenticatedUser | null>(null);
+  const [uUsername, setUUsername] = useState('');
+  const [uFullName, setUFullName] = useState('');
+  const [uEmail, setUEmail] = useState('');
+  const [uPassword, setUPassword] = useState('');
+  const [uProfileId, setUProfileId] = useState('profile-samba-operator');
+  const [uGroupIds, setUGroupIds] = useState<string[]>([]);
+  const [uActive, setUActive] = useState(true);
+
+  // Profile / Group modal (shared structured permission editor)
+  const [roleModalKind, setRoleModalKind] = useState<'profile' | 'group' | null>(null);
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
+  const [roleName, setRoleName] = useState('');
+  const [roleDescription, setRoleDescription] = useState('');
+  const [rolePermissions, setRolePermissions] = useState<PermissionKey[]>([]);
+
+  const loadRbac = useCallback(async () => {
+    if (!token) return;
+    setLoading(true);
+    try {
+      const res = await apiRequest<RbacOverviewResponse>('/api/rbac/overview', { token });
+      setData(res);
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao carregar controle de acesso.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadRbac();
+  }, [loadRbac]);
+
+  const catalogByCategory = useMemo(() => {
+    const map = new Map<string, PermissionMeta[]>();
+    for (const item of data?.catalog ?? []) {
+      const existing = map.get(item.category) ?? [];
+      existing.push(item);
+      map.set(item.category, existing);
+    }
+    return Array.from(map.entries());
+  }, [data?.catalog]);
+
+  // Compute preview of effective permissions when creating/editing a panel user
+  const previewEffectiveCount = useMemo(() => {
+    if (!data) return 0;
+    const set = new Set<PermissionKey>();
+    const prof = data.profiles.find((p) => p.id === uProfileId);
+    if (prof) prof.permissions.forEach((p) => set.add(p));
+    for (const gid of uGroupIds) {
+      const grp = data.groups.find((g) => g.id === gid);
+      if (grp) grp.permissions.forEach((p) => set.add(p));
+    }
+    return set.size;
+  }, [data, uProfileId, uGroupIds]);
+
+  const openCreateUser = () => {
+    setEditingUser(null);
+    setUUsername('');
+    setUFullName('');
+    setUEmail('');
+    setUPassword('');
+    setUProfileId(data?.profiles[1]?.id || 'profile-super-admin');
+    setUGroupIds([]);
+    setUActive(true);
+    setUserModalOpen(true);
+  };
+
+  const openEditUser = (u: AuthenticatedUser) => {
+    setEditingUser(u);
+    setUUsername(u.username);
+    setUFullName(u.fullName);
+    setUEmail(u.email);
+    setUPassword('');
+    setUProfileId(u.profileId);
+    setUGroupIds(u.groupIds);
+    setUActive(u.active);
+    setUserModalOpen(true);
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setSaving(true);
+    setNotice(null);
+    try {
+      if (editingUser) {
+        await apiRequest(`/api/rbac/users/${editingUser.id}`, {
+          method: 'PUT',
+          token,
+          body: {
+            fullName: uFullName,
+            email: uEmail,
+            profileId: uProfileId,
+            groupIds: uGroupIds,
+            active: uActive,
+            password: uPassword || undefined,
+          },
+        });
+        setNotice({ kind: 'ok', text: `Operador "${editingUser.username}" atualizado.` });
+        if (editingUser.id === currentUser?.id) {
+          await refreshUser();
+        }
+      } else {
+        await apiRequest('/api/rbac/users', {
+          method: 'POST',
+          token,
+          body: {
+            username: uUsername,
+            fullName: uFullName,
+            email: uEmail,
+            password: uPassword,
+            profileId: uProfileId,
+            groupIds: uGroupIds,
+          },
+        });
+        setNotice({ kind: 'ok', text: `Operador "${uUsername}" criado com acesso RBAC personalizado.` });
+      }
+      setUserModalOpen(false);
+      await loadRbac();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao salvar operador.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteUser = async (u: AuthenticatedUser) => {
+    if (!token) return;
+    setNotice(null);
+    try {
+      await apiRequest(`/api/rbac/users/${u.id}`, { method: 'DELETE', token });
+      setNotice({ kind: 'ok', text: `Conta "${u.username}" removida.` });
+      await loadRbac();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao remover conta.',
+      });
+    }
+  };
+
+  const openRoleModal = (
+    kind: 'profile' | 'group',
+    existing?: AdminProfile | AccessGroup
+  ) => {
+    setRoleModalKind(kind);
+    if (existing) {
+      setEditingRoleId(existing.id);
+      setRoleName(existing.name);
+      setRoleDescription(existing.description);
+      setRolePermissions([...existing.permissions]);
+    } else {
+      setEditingRoleId(null);
+      setRoleName('');
+      setRoleDescription('');
+      setRolePermissions(['shares:read', 'logs:read']);
+    }
+  };
+
+  const toggleRolePermission = (key: PermissionKey) => {
+    setRolePermissions((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const handleSaveRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !roleModalKind) return;
+    setSaving(true);
+    setNotice(null);
+    const baseEndpoint = roleModalKind === 'profile' ? '/api/rbac/profiles' : '/api/rbac/groups';
+
+    try {
+      if (editingRoleId) {
+        await apiRequest(`${baseEndpoint}/${editingRoleId}`, {
+          method: 'PUT',
+          token,
+          body: {
+            name: roleName,
+            description: roleDescription,
+            permissions: rolePermissions,
+          },
+        });
+        setNotice({
+          kind: 'ok',
+          text: `${roleModalKind === 'profile' ? 'Perfil administrativo' : 'Grupo de permissão'} "${roleName}" atualizado.`,
+        });
+      } else {
+        await apiRequest(baseEndpoint, {
+          method: 'POST',
+          token,
+          body: {
+            name: roleName,
+            description: roleDescription,
+            permissions: rolePermissions,
+          },
+        });
+        setNotice({
+          kind: 'ok',
+          text: `${roleModalKind === 'profile' ? 'Perfil administrativo' : 'Grupo de permissão'} "${roleName}" criado.`,
+        });
+      }
+      setRoleModalKind(null);
+      await loadRbac();
+      await refreshUser();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao salvar permissões.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteRole = async (kind: 'profile' | 'group', id: string, name: string) => {
+    if (!token) return;
+    setNotice(null);
+    const endpoint =
+      kind === 'profile' ? `/api/rbac/profiles/${id}` : `/api/rbac/groups/${id}`;
+    try {
+      await apiRequest(endpoint, { method: 'DELETE', token });
+      setNotice({ kind: 'ok', text: `"${name}" removido com sucesso.` });
+      await loadRbac();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao excluir item.',
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {notice && (
+        <div
+          className={`flex items-center justify-between gap-4 rounded-lg border px-4 py-3 text-sm ${
+            notice.kind === 'ok'
+              ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+              : 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {notice.kind === 'ok' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+            )}
+            <span>{notice.text}</span>
+          </div>
+          <button type="button" onClick={() => setNotice(null)} className="text-xs underline">
+            Fechar
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 p-1">
+          {[
+            { id: 'users' as const, label: `Operadores (${data?.users.length ?? 0})` },
+            { id: 'profiles' as const, label: `Perfis Administrativos (${data?.profiles.length ?? 0})` },
+            { id: 'groups' as const, label: `Grupos de Permissão (${data?.groups.length ?? 0})` },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                tab === item.id
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div>
+          {tab === 'users' && (
+            <button
+              type="button"
+              onClick={openCreateUser}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              Novo operador do painel
+            </button>
+          )}
+          {tab === 'profiles' && (
+            <button
+              type="button"
+              onClick={() => openRoleModal('profile')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Novo perfil administrativo
+            </button>
+          )}
+          {tab === 'groups' && (
+            <button
+              type="button"
+              onClick={() => openRoleModal('group')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Novo grupo de permissão
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Tab 1: Panel Users */}
+      {tab === 'users' && (
+        <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <th className="px-5 py-3">Operador</th>
+                <th className="px-4 py-3">Perfil Administrativo</th>
+                <th className="px-4 py-3">Grupos de Permissão</th>
+                <th className="px-4 py-3 text-right">Permissões efetivas</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-5 py-3 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {loading ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                    Carregando operadores...
+                  </td>
+                </tr>
+              ) : !data || data.users.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                    Nenhuma conta cadastrada no banco local.
+                  </td>
+                </tr>
+              ) : (
+                data.users.map((u) => (
+                  <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="px-5 py-3.5">
+                      <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                        {u.username}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {u.fullName} · {u.email}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                      {u.profileName}
+                    </td>
+                    <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-400">
+                      {u.groupNames.length > 0 ? u.groupNames.join(' · ') : 'Nenhum grupo extra'}
+                    </td>
+                    <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                      {u.effectivePermissions.length}/{data.catalog.length}
+                    </td>
+                    <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
+                      <span
+                        className={
+                          u.active
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-700 dark:text-red-400'
+                        }
+                      >
+                        {u.active ? 'Ativo' : 'Desativado'}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditUser(u)}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Editar
+                        </button>
+                        {u.id !== currentUser?.id && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteUser(u)}
+                            className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Excluir
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {/* Tab 2: Administrative Profiles */}
+      {tab === 'profiles' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {data?.profiles.map((prof) => (
+            <article
+              key={prof.id}
+              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col justify-between"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                      {prof.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      {prof.description}
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    {prof.permissions.length} permissões
+                  </span>
+                </div>
+
+                <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 font-mono leading-relaxed">
+                  {prof.permissions.join(' · ')}
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <span className="text-slate-400">
+                  {prof.isSystem ? 'Perfil padrão do sistema' : 'Perfil personalizado'}
+                </span>
+                <div className="flex items-center gap-2">
+                  {prof.id !== 'profile-super-admin' && (
+                    <button
+                      type="button"
+                      onClick={() => openRoleModal('profile', prof)}
+                      className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      Editar permissões
+                    </button>
+                  )}
+                  {!prof.isSystem && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteRole('profile', prof.id, prof.name)}
+                      className="rounded border border-red-200 dark:border-red-900 px-2.5 py-1 font-medium text-red-700 dark:text-red-400"
+                    >
+                      Remover
+                    </button>
+                  )}
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
+      {/* Tab 3: Permission Groups */}
+      {tab === 'groups' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {data?.groups.map((grp) => (
+            <article
+              key={grp.id}
+              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col justify-between"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                      {grp.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      {grp.description}
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    {grp.permissions.length} permissões
+                  </span>
+                </div>
+
+                <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 font-mono leading-relaxed">
+                  {grp.permissions.join(' · ')}
+                </div>
+              </div>
+
+              <div className="mt-5 flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => openRoleModal('group', grp)}
+                  className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Editar grupo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteRole('group', grp.id, grp.name)}
+                  className="rounded border border-red-200 dark:border-red-900 px-2.5 py-1 font-medium text-red-700 dark:text-red-400"
+                >
+                  Excluir
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
+      {/* Panel User Create/Edit Modal */}
+      {userModalOpen && data && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                {editingUser ? `Editar operador ${editingUser.username}` : 'Novo operador do painel'}
+              </h3>
+              <button type="button" onClick={() => setUserModalOpen(false)} className="text-slate-400">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveUser} className="p-6 space-y-4">
+              {!editingUser && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Usuário de acesso
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={uUsername}
+                    onChange={(e) => setUUsername(e.target.value)}
+                    placeholder="ex.: carlos.ops"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Nome completo
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={uFullName}
+                    onChange={(e) => setUFullName(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    E-mail
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={uEmail}
+                    onChange={(e) => setUEmail(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {editingUser ? 'Redefinir senha (opcional)' : 'Senha de acesso (mín. 8 caracteres)'}
+                </label>
+                <input
+                  type="password"
+                  required={!editingUser}
+                  minLength={editingUser ? 0 : 8}
+                  value={uPassword}
+                  onChange={(e) => setUPassword(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Perfil Administrativo base
+                </label>
+                <select
+                  value={uProfileId}
+                  onChange={(e) => setUProfileId(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  {data.profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.permissions.length} permissões)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Grupos de permissão adicionais (soma de privilégios)
+                  </span>
+                  <span className="font-mono text-xs text-sky-700 dark:text-sky-400 tabular-nums">
+                    Total efetivo: {previewEffectiveCount}/{data.catalog.length}
+                  </span>
+                </div>
+                <div className="space-y-2 rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                  {data.groups.map((g) => (
+                    <label
+                      key={g.id}
+                      className="flex items-start gap-2.5 text-xs cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={uGroupIds.includes(g.id)}
+                        onChange={() =>
+                          setUGroupIds((prev) =>
+                            prev.includes(g.id)
+                              ? prev.filter((id) => id !== g.id)
+                              : [...prev, g.id]
+                          )
+                        }
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-700"
+                      />
+                      <span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100">
+                          {g.name}
+                        </span>
+                        <span className="block text-slate-500 dark:text-slate-400">
+                          {g.description}
+                        </span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {editingUser && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={uActive}
+                    onChange={(e) => setUActive(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-sky-700"
+                  />
+                  Conta ativa (desmarcar revoga imediatamente sessões abertas)
+                </label>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setUserModalOpen(false)}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-lg bg-sky-700 hover:bg-sky-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                >
+                  Salvar operador
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Profile / Group Permission Matrix Modal */}
+      {roleModalKind && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+        >
+          <div className="w-full max-w-2xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl my-8">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                {editingRoleId ? 'Editar' : 'Criar'}{' '}
+                {roleModalKind === 'profile' ? 'Perfil Administrativo' : 'Grupo de Permissão'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRoleModalKind(null)}
+                className="text-slate-400"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveRole} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Nome
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={roleName}
+                    onChange={(e) => setRoleName(e.target.value)}
+                    placeholder={
+                      roleModalKind === 'profile'
+                        ? 'ex.: Gestor de Storage'
+                        : 'ex.: Plantão de Infraestrutura'
+                    }
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Descrição
+                  </label>
+                  <input
+                    type="text"
+                    value={roleDescription}
+                    onChange={(e) => setRoleDescription(e.target.value)}
+                    placeholder="Escopo operacional desta função"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                {catalogByCategory.map(([category, perms]) => (
+                  <div
+                    key={category}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 p-4"
+                  >
+                    <h4 className="text-xs font-semibold text-slate-900 dark:text-white mb-3">
+                      {category}
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {perms.map((perm) => (
+                        <label
+                          key={perm.key}
+                          className="flex items-start gap-2.5 text-xs cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={rolePermissions.includes(perm.key)}
+                            onChange={() => toggleRolePermission(perm.key)}
+                            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-700"
+                          />
+                          <span>
+                            <span className="font-medium text-slate-800 dark:text-slate-200 block">
+                              {perm.label}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {perm.description}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setRoleModalKind(null)}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="rounded-lg bg-sky-700 hover:bg-sky-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                >
+                  Salvar permissões
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

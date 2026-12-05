@@ -1,0 +1,85 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface ServerConfig {
+  port: number;
+  mode: 'system' | 'sandbox';
+  dataDir: string;
+  smbConfPath: string;
+  shareRootPath: string;
+  logDirPath: string;
+  sessionSecret: string;
+  adminUsernameEnv: string;
+  adminPasswordEnv: string;
+}
+
+function canUseSystemSamba(smbConfPath: string): boolean {
+  try {
+    const smbdExists =
+      fs.existsSync('/usr/sbin/smbd') ||
+      fs.existsSync('/sbin/smbd') ||
+      fs.existsSync('/usr/bin/smbd');
+    if (!smbdExists) return false;
+    if (!fs.existsSync(smbConfPath)) return false;
+    fs.accessSync(smbConfPath, fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadConfig(): ServerConfig {
+  const port = Number(process.env.PORT || 3000);
+  const requestedMode = (process.env.SAMBA_MODE || 'auto').toLowerCase();
+  const dataDir = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+
+  const systemConf = process.env.SAMBA_CONF_PATH || '/etc/samba/smb.conf';
+  const isSystem =
+    requestedMode === 'system' ||
+    (requestedMode === 'auto' && canUseSystemSamba(systemConf));
+
+  const mode: 'system' | 'sandbox' = isSystem ? 'system' : 'sandbox';
+
+  const smbConfPath =
+    mode === 'system'
+      ? path.resolve(systemConf)
+      : path.join(dataDir, 'samba', 'smb.conf');
+
+  const shareRootPath =
+    mode === 'system'
+      ? path.resolve((process.env.SAMBA_SHARE_ROOTS || '/srv/samba').split(',')[0].trim())
+      : path.join(dataDir, 'samba', 'shares');
+
+  const logDirPath =
+    mode === 'system'
+      ? path.resolve(process.env.SAMBA_LOG_DIR || '/var/log/samba')
+      : path.join(dataDir, 'samba', 'logs');
+
+  // Ensure local directories exist
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o750 });
+  if (mode === 'sandbox') {
+    fs.mkdirSync(path.dirname(smbConfPath), { recursive: true, mode: 0o750 });
+    fs.mkdirSync(shareRootPath, { recursive: true, mode: 0o755 });
+    fs.mkdirSync(logDirPath, { recursive: true, mode: 0o750 });
+  }
+
+  const sessionSecret =
+    process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
+      ? process.env.SESSION_SECRET.trim()
+      : crypto.randomBytes(32).toString('hex');
+
+  return {
+    port,
+    mode,
+    dataDir,
+    smbConfPath,
+    shareRootPath,
+    logDirPath,
+    sessionSecret,
+    adminUsernameEnv: (process.env.ADMIN_USERNAME || 'admin').trim(),
+    adminPasswordEnv: (process.env.ADMIN_PASSWORD || '').trim(),
+  };
+}
+
+export const serverConfig = loadConfig();

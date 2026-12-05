@@ -1,0 +1,17 @@
+Package: sambaguard-web
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: all
+Installed-Size: @INSTALLED_SIZE@
+Depends: samba (>= 2:4.19), samba-common-bin, acl, nodejs (>= 20.0.0), systemd, adduser, openssl, sudo
+Recommends: ufw
+Maintainer: SambaGuard Maintainers <maintainer@sambaguard.local>
+Homepage: https://github.com/sambaguard/sambaguard-web
+Description: Painel web modular para gerenciamento de servidores Samba
+ SambaGuard oferece uma interface web segura para administrar
+ compartilhamentos Samba (smb.conf), diretorios e permissoes POSIX,
+ contas e grupos SMB, controle de acesso RBAC por perfil e grupo, e
+ monitoramento de logs em tempo real via WebSocket.
+ .
+ Projetado e homologado para Debian 13 (Trixie) e Ubuntu 26.04 LTS.
