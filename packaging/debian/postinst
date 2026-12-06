@@ -20,6 +20,7 @@ case "$1" in
 
     # 2. Preparar diretorios de estado, configuracao, logs e raiz de compartilhamentos
     install -d -o sambaguard -g sambaguard -m 0750 /var/lib/sambaguard
+    chown -R sambaguard:sambaguard /var/lib/sambaguard
     install -d -o root -g sambaguard -m 0750 /etc/sambaguard
     install -d -o root -g sambashare -m 2775 /srv/samba
     install -d -o root -g adm -m 0755 /var/log/samba

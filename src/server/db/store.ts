@@ -353,74 +353,99 @@ function createInitialState(shareRoot: string): PersistedState {
 class StateStore {
   private filePath: string;
   private state: PersistedState;
+  private lastMtimeMs = 0;
 
   constructor() {
     this.filePath = path.join(serverConfig.dataDir, 'state.json');
     this.state = this.load();
   }
 
+  private migrateState(parsed: PersistedState): boolean {
+    let migrated = false;
+    for (const p of parsed.profiles ?? []) {
+      if (
+        (p.id === 'profile-super-admin' ||
+          p.id === 'profile-samba-operator' ||
+          p.id === 'profile-auditor') &&
+        !p.permissions.includes('files:access')
+      ) {
+        p.permissions.push('files:access');
+        migrated = true;
+      }
+    }
+    if (!parsed.profiles.some((p) => p.id === 'profile-web-files')) {
+      parsed.profiles.push({
+        id: 'profile-web-files',
+        name: 'Usuário de Arquivos Web',
+        description:
+          'Acesso simplificado pelo navegador para baixar e enviar arquivos apenas nos compartilhamentos autorizados.',
+        permissions: ['files:access'],
+        isSystem: true,
+        createdAt: new Date().toISOString(),
+      });
+      migrated = true;
+    }
+    for (const u of parsed.panelUsers ?? []) {
+      if (typeof u.mustChangePassword !== 'boolean') {
+        u.mustChangePassword = false;
+        migrated = true;
+      }
+      if (typeof u.passwordMaxAgeDays !== 'number') {
+        u.passwordMaxAgeDays = 30;
+        migrated = true;
+      }
+      if (!u.passwordLastChangedAt) {
+        u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
+        migrated = true;
+      }
+    }
+    for (const su of parsed.sambaUsers ?? []) {
+      if (typeof su.mustChangePassword !== 'boolean') {
+        su.mustChangePassword = false;
+        migrated = true;
+      }
+      if (typeof su.passwordMaxAgeDays !== 'number') {
+        su.passwordMaxAgeDays = 30;
+        migrated = true;
+      }
+    }
+    return migrated;
+  }
+
   private load(): PersistedState {
     if (fs.existsSync(this.filePath)) {
+      let raw: string;
       try {
-        const raw = fs.readFileSync(this.filePath, 'utf-8');
+        raw = fs.readFileSync(this.filePath, 'utf-8');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EACCES' || code === 'EPERM') {
+          throw new Error(
+            `Sem permissão para ler ${this.filePath} (${code}). Verifique o proprietário de ${serverConfig.dataDir}.`
+          );
+        }
+        throw err;
+      }
+
+      try {
         const parsed = JSON.parse(raw) as PersistedState;
         if (parsed && Array.isArray(parsed.profiles) && Array.isArray(parsed.shares)) {
-          // Backfill password policy fields and web files profile/permission on existing persisted state
-          let migrated = false;
-          for (const p of parsed.profiles ?? []) {
-            if (
-              (p.id === 'profile-super-admin' ||
-                p.id === 'profile-samba-operator' ||
-                p.id === 'profile-auditor') &&
-              !p.permissions.includes('files:access')
-            ) {
-              p.permissions.push('files:access');
-              migrated = true;
-            }
-          }
-          if (!parsed.profiles.some((p) => p.id === 'profile-web-files')) {
-            parsed.profiles.push({
-              id: 'profile-web-files',
-              name: 'Usuário de Arquivos Web',
-              description:
-                'Acesso simplificado pelo navegador para baixar e enviar arquivos apenas nos compartilhamentos autorizados.',
-              permissions: ['files:access'],
-              isSystem: true,
-              createdAt: new Date().toISOString(),
-            });
-            migrated = true;
-          }
-          for (const u of parsed.panelUsers ?? []) {
-            if (typeof u.mustChangePassword !== 'boolean') {
-              u.mustChangePassword = false;
-              migrated = true;
-            }
-            if (typeof u.passwordMaxAgeDays !== 'number') {
-              u.passwordMaxAgeDays = 30;
-              migrated = true;
-            }
-            if (!u.passwordLastChangedAt) {
-              u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
-              migrated = true;
-            }
-          }
-          for (const su of parsed.sambaUsers ?? []) {
-            if (typeof su.mustChangePassword !== 'boolean') {
-              su.mustChangePassword = false;
-              migrated = true;
-            }
-            if (typeof su.passwordMaxAgeDays !== 'number') {
-              su.passwordMaxAgeDays = 30;
-              migrated = true;
-            }
-          }
+          const migrated = this.migrateState(parsed);
           if (migrated) {
             this.persist(parsed);
+          } else {
+            this.refreshMtime();
           }
           return parsed;
         }
       } catch {
-        // Fall through to clean initialization if file is corrupted
+        // Preserve corrupted file as backup before reinitializing cleanly
+        try {
+          const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+          fs.copyFileSync(this.filePath, backupPath);
+        } catch {
+          // Ignore backup failure
+        }
       }
     }
     const initial = createInitialState(serverConfig.shareRootPath);
@@ -428,20 +453,47 @@ class StateStore {
     return initial;
   }
 
+  private refreshMtime(): void {
+    try {
+      this.lastMtimeMs = fs.statSync(this.filePath).mtimeMs;
+    } catch {
+      // Ignore stat error
+    }
+  }
+
   private persist(nextState: PersistedState): void {
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o750 });
     const tmpPath = `${this.filePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(nextState, null, 2), { encoding: 'utf-8', mode: 0o600 });
     fs.renameSync(tmpPath, this.filePath);
+    this.refreshMtime();
   }
 
   public get(): PersistedState {
+    try {
+      if (fs.existsSync(this.filePath)) {
+        const stat = fs.statSync(this.filePath);
+        if (stat.mtimeMs > this.lastMtimeMs) {
+          const raw = fs.readFileSync(this.filePath, 'utf-8');
+          const parsed = JSON.parse(raw) as PersistedState;
+          if (parsed && Array.isArray(parsed.profiles) && Array.isArray(parsed.shares)) {
+            this.migrateState(parsed);
+            this.state = parsed;
+            this.lastMtimeMs = stat.mtimeMs;
+          }
+        }
+      }
+    } catch {
+      // Keep last valid in-memory state if external read transiently fails
+    }
     return this.state;
   }
 
   public update(mutator: (draft: PersistedState) => void): PersistedState {
-    mutator(this.state);
-    this.persist(this.state);
+    const draft = structuredClone(this.get());
+    mutator(draft);
+    this.persist(draft);
+    this.state = draft;
     return this.state;
   }
 }

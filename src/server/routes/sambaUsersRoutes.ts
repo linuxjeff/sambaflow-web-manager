@@ -19,6 +19,30 @@ const UNIX_NAME_RE = /^[a-z_][a-z0-9._-]{1,31}$/;
 
 type SimpleShareLevel = 'none' | 'read' | 'write';
 
+function setsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((item) => setA.has(item));
+}
+
+function trySyncSmbConf(actorUsername?: string): string | null {
+  try {
+    const next = stateStore.get();
+    writeSmbConf(next.globalConfig, next.shares);
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Falha ao sincronizar smb.conf.';
+    logEngine.record({
+      source: 'smbd',
+      level: 'warn',
+      username: actorUsername,
+      action: 'smbconf.sync_warning',
+      message: `Conta salva no painel, mas não foi possível gravar smb.conf agora (${msg}).`,
+    });
+    return 'Conta salva com sucesso, porém o arquivo smb.conf não pôde ser sincronizado automaticamente (verifique permissões em /etc/samba).';
+  }
+}
+
 function applyUserShareAccess(
   shares: ReturnType<typeof stateStore.get>['shares'],
   username: string,
@@ -53,12 +77,25 @@ function applyUserShareAccess(
       write.add(username);
     }
 
-    share.validUsers = Array.from(valid);
-    share.writeList = Array.from(write);
-    share.readList = Array.from(read);
-    share.adminUsers = Array.from(admin);
-    share.updatedAt = new Date().toISOString();
-    changed = true;
+    const nextValid = Array.from(valid);
+    const nextWrite = Array.from(write);
+    const nextRead = Array.from(read);
+    const nextAdmin = Array.from(admin);
+
+    const shareChanged =
+      !setsEqual(share.validUsers, nextValid) ||
+      !setsEqual(share.writeList, nextWrite) ||
+      !setsEqual(share.readList, nextRead) ||
+      !setsEqual(share.adminUsers, nextAdmin);
+
+    if (shareChanged) {
+      share.validUsers = nextValid;
+      share.writeList = nextWrite;
+      share.readList = nextRead;
+      share.adminUsers = nextAdmin;
+      share.updatedAt = new Date().toISOString();
+      changed = true;
+    }
   }
 
   return changed;
@@ -189,14 +226,13 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
         existingPanel.passwordMaxAgeDays = passwordMaxAgeDays;
         existingPanel.passwordLastChangedAt = now;
         webAccountLinked = true;
+      } else if (existingPanel.active) {
+        webAccountLinked = true;
       }
     }
   });
 
-  if (smbConfChanged) {
-    const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
-  }
+  const warning = smbConfChanged ? trySyncSmbConf(req.user?.username) : null;
 
   logEngine.record({
     source: 'audit',
@@ -206,7 +242,12 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     message: `Usuário "${username}" (UID ${nextUid}) criado${webAccountLinked ? ' com acesso Web habilitado' : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
-  res.status(201).json({ user: created, webAccountLinked });
+  res.status(201).json({
+    user: created,
+    webAccountLinked,
+    loginUsername: username,
+    warning: warning ?? undefined,
+  });
 });
 
 sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: AuthedRequest, res) => {
@@ -362,10 +403,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     revokeSessionsForUser(revokedPanelUserId);
   }
 
-  if (smbConfChanged) {
-    const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
-  }
+  const warning = smbConfChanged ? trySyncSmbConf(req.user?.username) : null;
 
   logEngine.record({
     source: 'audit',
@@ -375,7 +413,16 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     message: `Conta "${existing.username}" atualizada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
-  res.json({ user: stateStore.get().sambaUsers.find((u) => u.id === id) });
+  const refreshed = stateStore.get();
+  const webAccountLinked = refreshed.panelUsers.some(
+    (u) => u.username.toLowerCase() === existing.username.toLowerCase() && u.active
+  );
+
+  res.json({
+    user: refreshed.sambaUsers.find((u) => u.id === id),
+    webAccountLinked,
+    warning: warning ?? undefined,
+  });
 });
 
 sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: AuthedRequest, res) => {
@@ -414,8 +461,7 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
     revokeSessionsForUser(removedWebUserId);
   }
 
-  const next = stateStore.get();
-  writeSmbConf(next.globalConfig, next.shares);
+  const warning = trySyncSmbConf(req.user?.username);
 
   logEngine.record({
     source: 'audit',
@@ -425,7 +471,7 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
     message: `Conta Samba "${existing.username}" removida da base pdbedit e das ACLs de compartilhamento.`,
   });
 
-  res.json({ ok: true });
+  res.json({ ok: true, warning: warning ?? undefined });
 });
 
 sambaUsersRouter.post('/groups', requirePermission('users:write'), (req: AuthedRequest, res) => {
@@ -497,8 +543,8 @@ sambaUsersRouter.put(
       target.updatedAt = new Date().toISOString();
     });
 
+    const warning = trySyncSmbConf(req.user?.username);
     const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
 
     logEngine.record({
       source: 'audit',
@@ -509,6 +555,6 @@ sambaUsersRouter.put(
       message: `Matriz de acesso de [${existing.name}] atualizada (${validUsers.length} válidos, ${writeList.length} escrita, ${adminUsers.length} admin).`,
     });
 
-    res.json({ share: next.shares.find((s) => s.id === shareId) });
+    res.json({ share: next.shares.find((s) => s.id === shareId), warning: warning ?? undefined });
   }
 );

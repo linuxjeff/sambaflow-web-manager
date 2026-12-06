@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -65,6 +67,13 @@ export function AccessControlView() {
   const [uActive, setUActive] = useState(true);
   const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
   const [uMustChangePassword, setUMustChangePassword] = useState(true);
+  const [createdOperator, setCreatedOperator] = useState<{
+    username: string;
+    email: string;
+    mustChangePassword: boolean;
+  } | null>(null);
+  const [copiedOperatorLogin, setCopiedOperatorLogin] = useState(false);
+  const userFormRef = useRef<HTMLFormElement>(null);
 
   // Profile / Group modal (shared structured permission editor)
   const [roleModalKind, setRoleModalKind] = useState<'profile' | 'group' | null>(null);
@@ -150,21 +159,26 @@ export function AccessControlView() {
     setUserModalOpen(true);
   };
 
+  const showUserModalError = (msg: string) => {
+    setUserModalError(msg);
+    userFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!token || saving) return;
     setUserModalError(null);
 
     const targetUsername = (editingUser ? editingUser.username : uUsername).trim().toLowerCase();
     const needsPassword = !editingUser || uPassword.length > 0;
     if (needsPassword && !isStrongPassword(uPassword, targetUsername)) {
-      setUserModalError(
+      showUserModalError(
         'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo, sem espaços e sem conter o login).'
       );
       return;
     }
     if (needsPassword && uPassword !== uConfirmPassword) {
-      setUserModalError('A confirmação de senha não confere com a senha digitada.');
+      showUserModalError('A confirmação de senha não confere com a senha digitada.');
       return;
     }
 
@@ -191,7 +205,7 @@ export function AccessControlView() {
           await refreshUser();
         }
       } else {
-        await apiRequest('/api/rbac/users', {
+        const res = await apiRequest<{ user: AuthenticatedUser }>('/api/rbac/users', {
           method: 'POST',
           token,
           body: {
@@ -205,9 +219,16 @@ export function AccessControlView() {
             mustChangePassword: uMustChangePassword,
           },
         });
+        const savedLogin = res.user?.username || targetUsername;
+        setCopiedOperatorLogin(false);
+        setCreatedOperator({
+          username: savedLogin,
+          email: res.user?.email || uEmail.trim(),
+          mustChangePassword: uMustChangePassword,
+        });
         setNotice({
           kind: 'ok',
-          text: `Operador "${targetUsername}" criado com política de senha (${
+          text: `Operador "${savedLogin}" criado com política de senha (${
             uPasswordMaxAgeDays === 0 ? 'sem expiração' : `${uPasswordMaxAgeDays} dias`
           }).`,
         });
@@ -215,7 +236,7 @@ export function AccessControlView() {
       setUserModalOpen(false);
       await loadRbac();
     } catch (err) {
-      setUserModalError(err instanceof Error ? err.message : 'Erro ao salvar operador.');
+      showUserModalError(err instanceof Error ? err.message : 'Erro ao salvar operador.');
     } finally {
       setSaving(false);
     }
@@ -348,6 +369,52 @@ export function AccessControlView() {
           <button type="button" onClick={() => setNotice(null)} className="text-xs underline">
             Fechar
           </button>
+        </div>
+      )}
+
+      {createdOperator && (
+        <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 px-4 py-3.5 text-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-900 dark:text-white">
+                Operador pronto para acesso:{' '}
+                <span className="font-mono text-sky-800 dark:text-sky-300">
+                  {createdOperator.username}
+                </span>
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-400">
+                Entre com o login <span className="font-mono">{createdOperator.username}</span>
+                {createdOperator.email ? ` ou e-mail ${createdOperator.email}` : ''}.{' '}
+                {createdOperator.mustChangePassword
+                  ? 'No primeiro acesso será obrigatória a troca para uma senha pessoal forte.'
+                  : 'Conta liberada para acesso imediato.'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(createdOperator.username);
+                  setCopiedOperatorLogin(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-800"
+              >
+                {copiedOperatorLogin ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedOperatorLogin ? 'Login copiado' : 'Copiar login'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatedOperator(null)}
+                className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 px-1.5 py-1"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -650,6 +717,7 @@ export function AccessControlView() {
               </button>
             </div>
             <form
+              ref={userFormRef}
               onSubmit={handleSaveUser}
               autoComplete="off"
               className="p-6 space-y-4 max-h-[80vh] overflow-y-auto"
@@ -677,7 +745,7 @@ export function AccessControlView() {
                     spellCheck={false}
                     required
                     value={uUsername}
-                    onChange={(e) => setUUsername(e.target.value)}
+                    onChange={(e) => setUUsername(e.target.value.replace(/\s+/g, '.').toLowerCase())}
                     placeholder="ex.: carlos.ops"
                     className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
                   />
@@ -914,6 +982,16 @@ export function AccessControlView() {
                 </label>
               )}
 
+              {userModalError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{userModalError}</span>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
@@ -927,7 +1005,7 @@ export function AccessControlView() {
                   disabled={saving}
                   className="rounded-lg bg-sky-700 hover:bg-sky-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
                 >
-                  Salvar operador
+                  {saving ? 'Salvando...' : 'Salvar operador'}
                 </button>
               </div>
             </form>

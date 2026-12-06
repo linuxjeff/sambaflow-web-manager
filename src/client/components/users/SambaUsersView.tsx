@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -158,6 +160,14 @@ export function SambaUsersView() {
   const [uEnableWebAccess, setUEnableWebAccess] = useState(true);
   const [uShareAccess, setUShareAccess] = useState<Record<string, SimpleShareAccess>>({});
   const [showAdvancedUser, setShowAdvancedUser] = useState(false);
+  const [createdSummary, setCreatedSummary] = useState<{
+    username: string;
+    webAccess: boolean;
+    mustChangePassword: boolean;
+    warning?: string;
+  } | null>(null);
+  const [copiedLogin, setCopiedLogin] = useState(false);
+  const userFormRef = useRef<HTMLFormElement>(null);
 
   // Create group modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -219,7 +229,7 @@ export function SambaUsersView() {
     setUserModalOpen(true);
   };
 
-  const openEditUser = (u: SambaUserAccount) => {
+  const openEditUser = (u: SambaUserAccount, forceEnableWeb = false) => {
     setEditingUser(u);
     setUsernameTouched(true);
     setUUsername(u.username);
@@ -232,7 +242,7 @@ export function SambaUsersView() {
     setUEnabled(u.enabled);
     setUPasswordMaxAgeDays(u.passwordMaxAgeDays ?? 30);
     setUMustChangePassword(u.mustChangePassword ?? false);
-    setUEnableWebAccess(webAccessUsernames.includes(u.username.toLowerCase()));
+    setUEnableWebAccess(forceEnableWeb || webAccessUsernames.includes(u.username.toLowerCase()));
     const currentAccess: Record<string, SimpleShareAccess> = {};
     for (const s of shares) {
       currentAccess[s.id] = resolveDirectUserShareLevel(s, u.username);
@@ -248,23 +258,28 @@ export function SambaUsersView() {
       !webAccessUsernames.includes(editingUser.username.toLowerCase())
   );
 
+  const showModalValidationError = (msg: string) => {
+    setModalError(msg);
+    userFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!token || saving) return;
     setModalError(null);
 
     const targetUsername = (editingUser ? editingUser.username : uUsername).trim().toLowerCase();
     const needsPassword = !editingUser || requiresPasswordForWebActivation || uPassword.length > 0;
 
     if (needsPassword && !isStrongPassword(uPassword, targetUsername)) {
-      setModalError(
+      showModalValidationError(
         'A senha precisa cumprir todos os requisitos de senha forte (mínimo 8 caracteres, maiúscula, minúscula, número e símbolo, sem espaços e sem conter o login).'
       );
       return;
     }
 
     if (needsPassword && uPassword !== uConfirmPassword) {
-      setModalError('A confirmação de senha não confere com a senha digitada.');
+      showModalValidationError('A confirmação de senha não confere com a senha digitada.');
       return;
     }
 
@@ -272,7 +287,11 @@ export function SambaUsersView() {
     setNotice(null);
     try {
       if (editingUser) {
-        await apiRequest(`/api/samba/users/${editingUser.id}`, {
+        const res = await apiRequest<{
+          user: SambaUserAccount;
+          webAccountLinked?: boolean;
+          warning?: string;
+        }>(`/api/samba/users/${editingUser.id}`, {
           method: 'PUT',
           token,
           body: {
@@ -286,9 +305,28 @@ export function SambaUsersView() {
             shareAccess: uShareAccess,
           },
         });
-        setNotice({ kind: 'ok', text: `Usuário "${editingUser.username}" atualizado.` });
+        setNotice({
+          kind: 'ok',
+          text: res.warning
+            ? `Usuário "${editingUser.username}" atualizado. Aviso: ${res.warning}`
+            : `Usuário "${editingUser.username}" atualizado.`,
+        });
+        if (requiresPasswordForWebActivation || uPassword.length > 0) {
+          setCopiedLogin(false);
+          setCreatedSummary({
+            username: editingUser.username,
+            webAccess: Boolean(res.webAccountLinked ?? uEnableWebAccess),
+            mustChangePassword: uMustChangePassword,
+            warning: res.warning,
+          });
+        }
       } else {
-        await apiRequest('/api/samba/users', {
+        const res = await apiRequest<{
+          user: SambaUserAccount;
+          webAccountLinked: boolean;
+          loginUsername?: string;
+          warning?: string;
+        }>('/api/samba/users', {
           method: 'POST',
           token,
           body: {
@@ -303,17 +341,25 @@ export function SambaUsersView() {
             shareAccess: uShareAccess,
           },
         });
+        const savedLogin = res.loginUsername || res.user?.username || targetUsername;
+        setCopiedLogin(false);
+        setCreatedSummary({
+          username: savedLogin,
+          webAccess: Boolean(res.webAccountLinked),
+          mustChangePassword: uMustChangePassword,
+          warning: res.warning,
+        });
         setNotice({
           kind: 'ok',
-          text: `Usuário "${targetUsername}" criado${
-            uEnableWebAccess ? ' com acesso via Web e SMB' : ' (somente SMB)'
+          text: `Usuário "${savedLogin}" criado${
+            res.webAccountLinked ? ' com acesso via Web e SMB' : ' (somente SMB)'
           }.`,
         });
       }
       setUserModalOpen(false);
       await loadAll();
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : 'Erro ao salvar usuário.');
+      showModalValidationError(err instanceof Error ? err.message : 'Erro ao salvar usuário.');
     } finally {
       setSaving(false);
     }
@@ -442,6 +488,50 @@ export function SambaUsersView() {
         </div>
       )}
 
+      {createdSummary && (
+        <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 px-4 py-3.5 text-sm">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-900 dark:text-white">
+                Conta pronta para acesso: <span className="font-mono text-sky-800 dark:text-sky-300">{createdSummary.username}</span>
+              </div>
+              <div className="text-xs text-slate-600 dark:text-slate-400">
+                {createdSummary.webAccess
+                  ? createdSummary.mustChangePassword
+                    ? 'Acesso Web ativo. No primeiro login, o sistema solicitará a troca obrigatória para uma senha pessoal forte.'
+                    : 'Acesso Web ativo e liberado para entrada imediata.'
+                  : 'Conta criada somente para SMB (sem login Web). Para liberar acesso Web, clique em Ativar Web.'}
+              </div>
+              {createdSummary.warning && (
+                <div className="text-xs text-amber-700 dark:text-amber-400">
+                  {createdSummary.warning}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(createdSummary.username);
+                  setCopiedLogin(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-800"
+              >
+                {copiedLogin ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedLogin ? 'Login copiado' : 'Copiar login'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatedSummary(null)}
+                className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 px-1.5 py-1"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 p-1">
           {[
@@ -565,6 +655,15 @@ export function SambaUsersView() {
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
                         {canWriteUsers ? (
                           <div className="inline-flex items-center gap-2">
+                            {!hasWeb && u.enabled && (
+                              <button
+                                type="button"
+                                onClick={() => openEditUser(u, true)}
+                                className="rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                              >
+                                Ativar Web
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => openEditUser(u)}
@@ -763,6 +862,7 @@ export function SambaUsersView() {
             </div>
 
             <form
+              ref={userFormRef}
               onSubmit={handleSaveUser}
               autoComplete="off"
               className="p-6 space-y-5 max-h-[80vh] overflow-y-auto"
@@ -816,11 +916,19 @@ export function SambaUsersView() {
                     value={uUsername}
                     onChange={(e) => {
                       setUsernameTouched(true);
-                      setUUsername(e.target.value);
+                      setUUsername(e.target.value.replace(/\s+/g, '.').toLowerCase());
                     }}
                     placeholder="ex.: maria.oliveira"
                     className="mt-1 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono disabled:opacity-60"
                   />
+                  {!editingUser && uUsername.trim() && (
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Login exato para entrar:{' '}
+                      <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
+                        {uUsername.trim().toLowerCase()}
+                      </span>
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1109,6 +1217,16 @@ export function SambaUsersView() {
                   </div>
                 )}
               </div>
+
+              {modalError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{modalError}</span>
+                </div>
+              )}
 
               <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
                 <button

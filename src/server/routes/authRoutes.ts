@@ -111,8 +111,22 @@ authRouter.post('/setup', (req, res) => {
   res.status(201).json({ token, user: authUser });
 });
 
+function normalizeForHint(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, '.');
+}
+
 authRouter.post('/login', (req, res) => {
-  const username = String(req.body?.username || '').trim().toLowerCase();
+  const rawInput = String(req.body?.username || '').trim();
+  // Strip optional Windows/SMB domain prefix (e.g. WORKGROUP\usuario)
+  const stripped = rawInput.includes('\\')
+    ? rawInput.slice(rawInput.lastIndexOf('\\') + 1).trim()
+    : rawInput;
+  const username = stripped.toLowerCase();
   const password = String(req.body?.password || '');
 
   if (!username || !password) {
@@ -169,15 +183,39 @@ authRouter.post('/login', (req, res) => {
     }
   }
 
-  const stored = state.panelUsers.find((u) => u.username.toLowerCase() === username);
+  const stored = state.panelUsers.find(
+    (u) =>
+      u.username.toLowerCase() === username ||
+      (u.email && u.email.trim().toLowerCase() === username)
+  );
   const passwordValid = stored ? verifyPassword(password, stored.passwordHash) : false;
   if (!stored || !stored.active || !passwordValid) {
     let reason = 'usuário não cadastrado para acesso Web';
     if (!stored) {
-      const existsInSamba = state.sambaUsers.some((u) => u.username.toLowerCase() === username);
+      const normalizedInput = normalizeForHint(username);
+      const existsInSamba = state.sambaUsers.find(
+        (u) =>
+          u.username.toLowerCase() === username ||
+          normalizeForHint(u.fullName) === normalizedInput
+      );
       if (existsInSamba) {
-        reason =
-          'conta existe apenas no Samba sem acesso Web habilitado (ative em Usuários e Permissões)';
+        const hasWebAccount = state.panelUsers.some(
+          (p) => p.username.toLowerCase() === existsInSamba.username.toLowerCase()
+        );
+        reason = hasWebAccount
+          ? `login digitado não confere com a conta cadastrada (use o login exato "${existsInSamba.username}")`
+          : `conta "${existsInSamba.username}" existe apenas no Samba sem acesso Web habilitado (ative em Usuários e Permissões)`;
+      } else {
+        const firstToken = normalizedInput.split(/[._@-]/)[0] || '';
+        const similarPanel = state.panelUsers.find(
+          (u) =>
+            normalizeForHint(u.fullName) === normalizedInput ||
+            (firstToken.length >= 3 && u.username.toLowerCase().startsWith(firstToken))
+        );
+        const activeWebCount = state.panelUsers.filter((u) => u.active).length;
+        reason = similarPanel
+          ? `usuário não cadastrado para acesso Web (dica: conta semelhante encontrada com login "${similarPanel.username}"; contas Web ativas: ${activeWebCount})`
+          : `usuário não cadastrado para acesso Web (contas Web ativas no banco: ${activeWebCount})`;
       }
     } else if (!stored.active) {
       reason = 'conta Web desativada';
