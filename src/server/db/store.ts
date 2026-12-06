@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AccessGroup,
@@ -22,6 +23,12 @@ export interface DirectoryMetaRecord {
   modeOctal: string;
 }
 
+export interface StoredSystemSettings {
+  mdnsName: string;
+  webPort: number;
+  updatedAt: string;
+}
+
 export interface PersistedState {
   version: number;
   profiles: AdminProfile[];
@@ -32,6 +39,16 @@ export interface PersistedState {
   sambaUsers: SambaUserAccount[];
   sambaGroups: SambaGroup[];
   directoryMeta: Record<string, DirectoryMetaRecord>;
+  systemSettings: StoredSystemSettings;
+}
+
+function getDefaultMdnsName(): string {
+  const raw = os.hostname().split('.')[0]?.toLowerCase() ?? 'sambaguard';
+  const cleaned = raw.replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 63);
+  if (!cleaned || cleaned.length < 2 || cleaned === 'localhost') {
+    return 'sambaguard';
+  }
+  return cleaned;
 }
 
 const ALL_PERMISSIONS: PermissionKey[] = [
@@ -347,6 +364,11 @@ function createInitialState(shareRoot: string): PersistedState {
       [engineeringDir]: { owner: 'root', group: 'engenharia', modeOctal: '2770' },
       [backupsDir]: { owner: 'svc-backup', group: 'ti-infra', modeOctal: '0750' },
     },
+    systemSettings: {
+      mdnsName: getDefaultMdnsName(),
+      webPort: serverConfig.port,
+      updatedAt: now,
+    },
   };
 }
 
@@ -406,6 +428,23 @@ class StateStore {
       }
       if (typeof su.passwordMaxAgeDays !== 'number') {
         su.passwordMaxAgeDays = 30;
+        migrated = true;
+      }
+    }
+    if (!parsed.systemSettings || typeof parsed.systemSettings.mdnsName !== 'string') {
+      parsed.systemSettings = {
+        mdnsName: getDefaultMdnsName(),
+        webPort: serverConfig.port,
+        updatedAt: new Date().toISOString(),
+      };
+      migrated = true;
+    } else {
+      if (parsed.systemSettings.mdnsName === 'localhost') {
+        parsed.systemSettings.mdnsName = 'sambaguard';
+        migrated = true;
+      }
+      if (typeof parsed.systemSettings.webPort !== 'number') {
+        parsed.systemSettings.webPort = serverConfig.port;
         migrated = true;
       }
     }

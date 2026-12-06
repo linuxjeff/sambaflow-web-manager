@@ -6,6 +6,7 @@ import { type AuthedRequest, requireAuth, requirePermission } from '../auth/sess
 import { stateStore } from '../db/store.ts';
 import { resolveConfinedPath } from '../samba/directoryManager.ts';
 import { logEngine } from '../samba/logWatcher.ts';
+import { reloadSmbdService, syncOsShareDirectory } from '../samba/osProvisioner.ts';
 import {
   sanitizePrincipalList,
   validateOctalMask,
@@ -79,7 +80,7 @@ sharesRouter.post('/validate', requirePermission('service:control'), async (req:
   }
 });
 
-sharesRouter.put('/global', requirePermission('shares:write'), (req: AuthedRequest, res) => {
+sharesRouter.put('/global', requirePermission('shares:write'), async (req: AuthedRequest, res) => {
   const body = req.body ?? {};
   const workgroup = String(body.workgroup || 'WORKGROUP')
     .trim()
@@ -113,6 +114,7 @@ sharesRouter.put('/global', requirePermission('shares:write'), (req: AuthedReque
 
   const next = stateStore.get();
   writeSmbConf(next.globalConfig, next.shares);
+  const reloadRes = await reloadSmbdService(req.user?.username);
 
   logEngine.record({
     source: 'audit',
@@ -122,10 +124,10 @@ sharesRouter.put('/global', requirePermission('shares:write'), (req: AuthedReque
     message: `Seção [global] atualizada (WORKGROUP=${next.globalConfig.workgroup}, minProtocol=${minProtocol}).`,
   });
 
-  res.json({ globalConfig: next.globalConfig });
+  res.json({ globalConfig: next.globalConfig, warning: reloadRes.warning });
 });
 
-sharesRouter.post('/', requirePermission('shares:write'), (req: AuthedRequest, res) => {
+sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequest, res) => {
   try {
     const body = req.body ?? {};
     const name = String(body.name || '').trim();
@@ -143,7 +145,7 @@ sharesRouter.post('/', requirePermission('shares:write'), (req: AuthedRequest, r
 
     const resolvedPath = resolveConfinedPath(String(body.path || name));
     if (body.createDirectoryIfMissing !== false && !fs.existsSync(resolvedPath)) {
-      fs.mkdirSync(resolvedPath, { recursive: true, mode: 0o770 });
+      fs.mkdirSync(resolvedPath, { recursive: true, mode: 0o775 });
     }
 
     const createMask = validateOctalMask(String(body.createMask || '0660'))
@@ -181,6 +183,9 @@ sharesRouter.post('/', requirePermission('shares:write'), (req: AuthedRequest, r
 
     const next = stateStore.get();
     writeSmbConf(next.globalConfig, next.shares);
+    const aclRes = await syncOsShareDirectory(share, req.user?.username);
+    const reloadRes = await reloadSmbdService(req.user?.username);
+    const warning = [aclRes.warning, reloadRes.warning].filter(Boolean).join(' ') || undefined;
 
     logEngine.record({
       source: 'smbd',
@@ -191,13 +196,13 @@ sharesRouter.post('/', requirePermission('shares:write'), (req: AuthedRequest, r
       message: `Compartilhamento [${share.name}] criado apontando para ${share.path}.`,
     });
 
-    res.status(201).json({ share });
+    res.status(201).json({ share, warning });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Dados inválidos.' });
   }
 });
 
-sharesRouter.put('/:id', requirePermission('shares:write'), (req: AuthedRequest, res) => {
+sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRequest, res) => {
   try {
     const { id } = req.params;
     const state = stateStore.get();
@@ -277,6 +282,9 @@ sharesRouter.put('/:id', requirePermission('shares:write'), (req: AuthedRequest,
 
     const next = stateStore.get();
     writeSmbConf(next.globalConfig, next.shares);
+    const aclRes = await syncOsShareDirectory(updatedShare, req.user?.username);
+    const reloadRes = await reloadSmbdService(req.user?.username);
+    const warning = [aclRes.warning, reloadRes.warning].filter(Boolean).join(' ') || undefined;
 
     logEngine.record({
       source: 'smbd',
@@ -287,13 +295,13 @@ sharesRouter.put('/:id', requirePermission('shares:write'), (req: AuthedRequest,
       message: `Compartilhamento [${updatedShare.name}] atualizado e gravado em smb.conf.`,
     });
 
-    res.json({ share: updatedShare });
+    res.json({ share: updatedShare, warning });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar compartilhamento.' });
   }
 });
 
-sharesRouter.delete('/:id', requirePermission('shares:delete'), (req: AuthedRequest, res) => {
+sharesRouter.delete('/:id', requirePermission('shares:delete'), async (req: AuthedRequest, res) => {
   const { id } = req.params;
   const state = stateStore.get();
   const existing = state.shares.find((s) => s.id === id);
@@ -308,6 +316,7 @@ sharesRouter.delete('/:id', requirePermission('shares:delete'), (req: AuthedRequ
 
   const next = stateStore.get();
   writeSmbConf(next.globalConfig, next.shares);
+  const reloadRes = await reloadSmbdService(req.user?.username);
 
   logEngine.record({
     source: 'smbd',
@@ -318,5 +327,5 @@ sharesRouter.delete('/:id', requirePermission('shares:delete'), (req: AuthedRequ
     message: `Compartilhamento [${existing.name}] removido de smb.conf (diretório físico preservado).`,
   });
 
-  res.json({ ok: true });
+  res.json({ ok: true, warning: reloadRes.warning });
 });

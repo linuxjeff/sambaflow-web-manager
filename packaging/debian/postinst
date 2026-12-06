@@ -18,6 +18,13 @@ case "$1" in
       usermod -aG adm sambaguard || true
     fi
 
+    # 1b. Garantir grupos POSIX padrao usados pelos compartilhamentos iniciais
+    for grp in colaboradores financeiro engenharia ti-infra; do
+      if ! getent group "$grp" >/dev/null 2>&1; then
+        groupadd --force "$grp" || true
+      fi
+    done
+
     # 2. Preparar diretorios de estado, configuracao, logs e raiz de compartilhamentos
     install -d -o sambaguard -g sambaguard -m 0750 /var/lib/sambaguard
     chown -R sambaguard:sambaguard /var/lib/sambaguard
@@ -54,7 +61,11 @@ case "$1" in
     chown sambaguard:sambaguard "$ENV_FILE"
     chmod 0600 "$ENV_FILE"
 
-    # 5. Validar politica sudoers minima
+    # 5. Validar politica sudoers minima e permissoes do helper privilegiado
+    if [ -f /usr/lib/sambaguard-web/sambaguard-syshelper ]; then
+      chown root:root /usr/lib/sambaguard-web/sambaguard-syshelper
+      chmod 0755 /usr/lib/sambaguard-web/sambaguard-syshelper
+    fi
     if [ -f /etc/sudoers.d/sambaguard ]; then
       chown root:root /etc/sudoers.d/sambaguard
       chmod 0440 /etc/sudoers.d/sambaguard
@@ -63,12 +74,39 @@ case "$1" in
       fi
     fi
 
+    # 5b. Publicar servico mDNS inicial no Avahi (descoberta no GNOME Nautilus) se instalado
+    ACTIVE_PORT="$(grep -E '^PORT=[0-9]+' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+    [ -n "$ACTIVE_PORT" ] || ACTIVE_PORT="3000"
+    if [ -d /etc/avahi/services ] && [ ! -f /etc/avahi/services/sambaguard.service ]; then
+      HOST_SHORT="$(hostname -s 2>/dev/null || echo sambaguard)"
+      cat > /etc/avahi/services/sambaguard.service <<EOF
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">${HOST_SHORT} (SambaGuard)</name>
+  <service>
+    <type>_smb._tcp</type>
+    <port>445</port>
+  </service>
+  <service>
+    <type>_http._tcp</type>
+    <port>${ACTIVE_PORT}</port>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>
+EOF
+      chmod 0644 /etc/avahi/services/sambaguard.service || true
+    fi
+
     # 6. Habilitar e iniciar servicos Samba e SambaGuard via systemd
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload || true
       systemctl enable smbd.service nmbd.service sambaguard-web.service || true
       systemctl restart smbd.service || systemctl start smbd.service || true
       systemctl restart nmbd.service || systemctl start nmbd.service || true
+      if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
+        systemctl reload-or-restart avahi-daemon.service >/dev/null 2>&1 || true
+      fi
       systemctl restart sambaguard-web.service || true
     elif command -v systemctl >/dev/null 2>&1; then
       # Em ambientes chroot/container (ex.: CI), apenas habilita a unidade
@@ -79,7 +117,8 @@ case "$1" in
     if command -v ufw >/dev/null 2>&1; then
       if ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow Samba >/dev/null 2>&1 || true
-        ufw allow 3000/tcp comment "SambaGuard Web" >/dev/null 2>&1 || true
+        ufw allow "${ACTIVE_PORT}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+        ufw allow 5353/udp comment "SambaGuard mDNS" >/dev/null 2>&1 || true
       fi
     fi
     ;;

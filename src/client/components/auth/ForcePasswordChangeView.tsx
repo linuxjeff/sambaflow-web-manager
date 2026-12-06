@@ -1,9 +1,15 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, KeyRound, LogOut, Server } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, LogOut, Moon, Server, Sun } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { isStrongPassword, PasswordStrengthChecklist } from './PasswordStrengthChecklist';
 
-export function ForcePasswordChangeView() {
+export function ForcePasswordChangeView({
+  darkMode,
+  onToggleTheme,
+}: {
+  darkMode: boolean;
+  onToggleTheme: () => void;
+}) {
   const { user, changePassword, logout } = useAuth();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -52,14 +58,26 @@ export function ForcePasswordChangeView() {
             <span className="text-base font-bold tracking-tight font-display">SambaGuard</span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void logout()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            Sair
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={darkMode ? 'Ativar tema claro' : 'Ativar tema escuro'}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {darkMode ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5" />}
+              {darkMode ? 'Tema claro' : 'Tema escuro'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sair
+            </button>
+          </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8">

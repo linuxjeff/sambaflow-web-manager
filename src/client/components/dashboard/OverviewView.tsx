@@ -12,7 +12,8 @@ export type NavSection =
   | 'samba-users'
   | 'logs'
   | 'rbac'
-  | 'packaging';
+  | 'system-settings'
+  | 'help';
 
 function formatUptime(seconds: number): string {
   const days = Math.floor(seconds / 86400);
@@ -183,7 +184,7 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
 
           <button
             type="button"
-            onClick={() => onNavigate('packaging')}
+            onClick={() => onNavigate('system-settings')}
             className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">

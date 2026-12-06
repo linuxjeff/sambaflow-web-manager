@@ -18,6 +18,7 @@ rm -rf "$BUILD_DIR"
 mkdir -p \
   "$STAGE_DIR/DEBIAN" \
   "$STAGE_DIR/opt/sambaguard-web/dist" \
+  "$STAGE_DIR/usr/lib/sambaguard-web" \
   "$STAGE_DIR/usr/lib/systemd/system" \
   "$STAGE_DIR/etc/sambaguard" \
   "$STAGE_DIR/etc/sudoers.d" \
@@ -47,7 +48,9 @@ node -e '
 
 (cd "$STAGE_DIR/opt/sambaguard-web" && npm install --omit=dev --no-audit --no-fund)
 
-echo "==> [4/5] Instalando unidades systemd, sudoers, docs e scripts Debian..."
+echo "==> [4/5] Instalando unidades systemd, sudoers, helper, docs e scripts Debian..."
+install -m 0755 "$ROOT_DIR/packaging/scripts/sambaguard-syshelper" \
+  "$STAGE_DIR/usr/lib/sambaguard-web/sambaguard-syshelper"
 install -m 0644 "$ROOT_DIR/packaging/systemd/sambaguard-web.service" \
   "$STAGE_DIR/usr/lib/systemd/system/sambaguard-web.service"
 install -m 0440 "$ROOT_DIR/packaging/sudoers/sambaguard" \

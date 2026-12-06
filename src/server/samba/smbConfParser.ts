@@ -63,9 +63,12 @@ export function serializeSmbConf(
     '   logging = file',
     `   map to guest = ${globalConfig.mapToGuest}`,
     `   usershare allow guests = ${globalConfig.usershareAllowGuests ? 'yes' : 'no'}`,
-    '   obey pam restrictions = yes',
+    '   obey pam restrictions = no',
     '   unix password sync = no',
-    '   pam password change = yes',
+    '   pam password change = no',
+    '   passdb backend = tdbsam',
+    '   ntlm auth = ntlmv2-only',
+    '   multicast dns register = yes',
     '   smb encrypt = desired',
     '',
   ];
@@ -106,6 +109,9 @@ export function serializeSmbConf(
 
     if (share.vfsObjects.length > 0) {
       lines.push(`   vfs objects = ${share.vfsObjects.join(' ')}`);
+      if (share.vfsObjects.includes('acl_xattr')) {
+        lines.push('   map acl inherit = yes');
+      }
       if (share.vfsObjects.includes('full_audit')) {
         lines.push('   full_audit:prefix = %u|%I|%S');
         lines.push('   full_audit:success = connect openat mkdirat unlinkat renameat');

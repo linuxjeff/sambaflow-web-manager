@@ -16,6 +16,7 @@ import {
 } from '../auth/session.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
+import { syncOsSambaPassword } from '../samba/osProvisioner.ts';
 
 export const rbacRouter = Router();
 
@@ -360,7 +361,7 @@ rbacRouter.post('/users', requirePermission('rbac:manage'), (req: AuthedRequest,
   res.status(201).json({ user: safeUser });
 });
 
-rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedRequest, res) => {
+rbacRouter.put('/users/:id', requirePermission('rbac:manage'), async (req: AuthedRequest, res) => {
   const { id } = req.params;
   const state = stateStore.get();
   const existing = state.panelUsers.find((u) => u.id === id);
@@ -429,6 +430,7 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
     }
   }
 
+  let hasMatchingSamba = false;
   stateStore.update((draft) => {
     const target = draft.panelUsers.find((u) => u.id === id);
     if (target) {
@@ -446,6 +448,7 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
         (su) => su.username.toLowerCase() === target.username.toLowerCase()
       );
       if (matchingSamba) {
+        hasMatchingSamba = true;
         matchingSamba.passwordMaxAgeDays = passwordMaxAgeDays;
         matchingSamba.mustChangePassword = mustChangePassword;
         if (newPassword.length > 0) {
@@ -457,6 +460,12 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
 
   if (!active || newPassword.length > 0) {
     revokeSessionsForUser(id);
+  }
+
+  let warning: string | undefined;
+  if (hasMatchingSamba && newPassword.length > 0) {
+    const smbRes = await syncOsSambaPassword(existing.username, newPassword, req.user?.username);
+    if (smbRes.warning) warning = smbRes.warning;
   }
 
   const next = stateStore.get();
@@ -471,7 +480,7 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), (req: AuthedReque
     message: `Conta "${safeUser.username}" atualizada (perfil: ${safeUser.profileName}, validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
-  res.json({ user: safeUser });
+  res.json({ user: safeUser, warning });
 });
 
 rbacRouter.delete('/users/:id', requirePermission('rbac:manage'), (req: AuthedRequest, res) => {

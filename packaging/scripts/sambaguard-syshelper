@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Helper privilegiado de escopo restrito para o servico sambaguard-web.
+# Executado exclusivamente via sudoers (root) com validacao estrita de argumentos.
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+UNIX_NAME_RE='^[a-z_][a-z0-9._-]{1,31}$'
+HOSTNAME_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+
+die() {
+  echo "sambaguard-syshelper: $*" >&2
+  exit 1
+}
+
+validate_unix_name() {
+  local val="${1:-}"
+  [[ "$val" =~ $UNIX_NAME_RE ]] || die "Nome POSIX invalido: $val"
+}
+
+validate_share_path() {
+  local raw="${1:-}"
+  local roots="${SAMBA_SHARE_ROOTS:-/srv/samba}"
+  local primary_root="${roots%%,*}"
+  [[ -n "$raw" ]] || die "Caminho vazio."
+  [[ "$raw" == /* ]] || die "Caminho deve ser absoluto."
+  [[ "$raw" != *".."* ]] || die "Caminho invalido."
+  [[ "$raw" == "$primary_root" || "$raw" == "$primary_root"/* ]] || \
+    die "Caminho fora da raiz permitida ($primary_root)."
+}
+
+ensure_group() {
+  local grp="${1:-}"
+  validate_unix_name "$grp"
+  if ! getent group "$grp" >/dev/null 2>&1; then
+    groupadd --force "$grp"
+  fi
+}
+
+cmd_ensure_group() {
+  ensure_group "${1:-}"
+}
+
+cmd_sync_user() {
+  local username="${1:-}"
+  local enabled="${2:-1}"
+  local groups_csv="${3:-colaboradores}"
+  local has_password="${4:-0}"
+
+  validate_unix_name "$username"
+  [[ "$enabled" == "0" || "$enabled" == "1" ]] || die "Parametro enabled invalido."
+  [[ "$has_password" == "0" || "$has_password" == "1" ]] || die "Parametro has_password invalido."
+
+  # Garantir grupos POSIX validados
+  local valid_groups=()
+  IFS=',' read -r -a raw_groups <<< "$groups_csv"
+  for g in "${raw_groups[@]}"; do
+    [[ -z "$g" ]] && continue
+    ensure_group "$g"
+    valid_groups+=("$g")
+  done
+  if [[ "${#valid_groups[@]}" -eq 0 ]]; then
+    ensure_group "colaboradores"
+    valid_groups=("colaboradores")
+  fi
+
+  local primary_group="${valid_groups[0]}"
+  local joined_groups
+  joined_groups="$(IFS=','; echo "${valid_groups[*]}")"
+
+  # Criar usuario Linux sem shell interativo se ainda nao existir
+  if ! id -u "$username" >/dev/null 2>&1; then
+    useradd \
+      --no-create-home \
+      --home-dir "/nonexistent" \
+      --shell /usr/sbin/nologin \
+      --gid "$primary_group" \
+      --groups "$joined_groups" \
+      --comment "SambaGuard SMB User" \
+      "$username"
+  else
+    # Nunca alterar contas de sistema (UID < 1000) ou root
+    local uid
+    uid="$(id -u "$username")"
+    if [[ "$uid" -ge 1000 ]]; then
+      usermod -g "$primary_group" -G "$joined_groups" "$username" || true
+    fi
+  fi
+
+  # Definir ou atualizar senha no banco tdbsam via stdin (nunca em argv)
+  if [[ "$has_password" == "1" ]]; then
+    local pwd=""
+    IFS= read -r pwd || true
+    [[ -n "$pwd" ]] || die "Senha vazia recebida via stdin."
+    printf '%s\n%s\n' "$pwd" "$pwd" | smbpasswd -a -s "$username" >/dev/null
+  fi
+
+  # Habilitar ou desabilitar conta Samba caso ja exista no tdbsam
+  if pdbedit -L "$username" >/dev/null 2>&1; then
+    if [[ "$enabled" == "1" ]]; then
+      smbpasswd -e "$username" >/dev/null 2>&1 || true
+    else
+      smbpasswd -d "$username" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+cmd_set_password() {
+  local username="${1:-}"
+  validate_unix_name "$username"
+
+  local pwd=""
+  IFS= read -r pwd || true
+  [[ -n "$pwd" ]] || die "Senha vazia recebida via stdin."
+
+  if ! id -u "$username" >/dev/null 2>&1; then
+    ensure_group "colaboradores"
+    useradd \
+      --no-create-home \
+      --home-dir "/nonexistent" \
+      --shell /usr/sbin/nologin \
+      --gid "colaboradores" \
+      --comment "SambaGuard SMB User" \
+      "$username"
+  fi
+
+  printf '%s\n%s\n' "$pwd" "$pwd" | smbpasswd -a -s "$username" >/dev/null
+  smbpasswd -e "$username" >/dev/null 2>&1 || true
+}
+
+cmd_delete_user() {
+  local username="${1:-}"
+  validate_unix_name "$username"
+  if pdbedit -L "$username" >/dev/null 2>&1; then
+    smbpasswd -x "$username" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_sync_share_dir() {
+  local share_path="${1:-}"
+  local force_group="${2:-}"
+  local read_csv="${3:-}"
+  local write_csv="${4:-}"
+
+  validate_share_path "$share_path"
+  mkdir -p "$share_path"
+
+  if [[ -n "$force_group" ]]; then
+    ensure_group "$force_group"
+    chgrp -R "$force_group" "$share_path" || true
+  elif getent group sambashare >/dev/null 2>&1; then
+    chgrp sambashare "$share_path" || true
+  fi
+
+  chmod 2775 "$share_path" || true
+
+  if command -v setfacl >/dev/null 2>&1; then
+    # Manter acesso completo do servico sambaguard para o portal Arquivos Web
+    if id -u sambaguard >/dev/null 2>&1; then
+      setfacl -m u:sambaguard:rwx "$share_path" || true
+      setfacl -d -m u:sambaguard:rwx "$share_path" || true
+    fi
+
+    IFS=',' read -r -a read_list <<< "$read_csv"
+    for principal in "${read_list[@]}"; do
+      [[ -z "$principal" ]] && continue
+      if [[ "$principal" == @* ]]; then
+        local g="${principal#@}"
+        validate_unix_name "$g"
+        ensure_group "$g"
+        setfacl -m "g:${g}:r-x" "$share_path" || true
+        setfacl -d -m "g:${g}:r-x" "$share_path" || true
+      else
+        validate_unix_name "$principal"
+        if id -u "$principal" >/dev/null 2>&1; then
+          setfacl -m "u:${principal}:r-x" "$share_path" || true
+          setfacl -d -m "u:${principal}:r-x" "$share_path" || true
+        fi
+      fi
+    done
+
+    IFS=',' read -r -a write_list <<< "$write_csv"
+    for principal in "${write_list[@]}"; do
+      [[ -z "$principal" ]] && continue
+      if [[ "$principal" == @* ]]; then
+        local g="${principal#@}"
+        validate_unix_name "$g"
+        ensure_group "$g"
+        setfacl -m "g:${g}:rwx" "$share_path" || true
+        setfacl -d -m "g:${g}:rwx" "$share_path" || true
+      else
+        validate_unix_name "$principal"
+        if id -u "$principal" >/dev/null 2>&1; then
+          setfacl -m "u:${principal}:rwx" "$share_path" || true
+          setfacl -d -m "u:${principal}:rwx" "$share_path" || true
+        fi
+      fi
+    done
+  fi
+}
+
+cmd_reload_smbd() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl reload smbd.service >/dev/null 2>&1 || systemctl restart smbd.service >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_apply_system_settings() {
+  local mdns_name="${1:-}"
+  local web_port="${2:-}"
+
+  [[ "$mdns_name" =~ $HOSTNAME_RE ]] || die "Nome mDNS invalido: $mdns_name"
+  [[ "$web_port" =~ ^[0-9]{2,5}$ ]] || die "Porta invalida: $web_port"
+  if [[ "$web_port" -ne 80 && "$web_port" -ne 443 && ( "$web_port" -lt 1024 || "$web_port" -gt 65535 ) ]]; then
+    die "Porta fora da faixa permitida (80, 443 ou 1024-65535)."
+  fi
+
+  # 1. Atualizar PORT no arquivo /etc/sambaguard/sambaguard.env preservando SESSION_SECRET
+  local env_file="/etc/sambaguard/sambaguard.env"
+  if [[ -f "$env_file" ]]; then
+    if grep -q '^PORT=' "$env_file"; then
+      sed -i "s|^PORT=.*|PORT=${web_port}|" "$env_file"
+    else
+      printf '\nPORT=%s\n' "$web_port" >> "$env_file"
+    fi
+    chown sambaguard:sambaguard "$env_file" || true
+    chmod 0600 "$env_file" || true
+  fi
+
+  # 2. Atualizar hostname mDNS do sistema (sem quebrar /etc/hosts)
+  if command -v hostnamectl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    hostnamectl set-hostname "$mdns_name" >/dev/null 2>&1 || true
+  fi
+  if [[ -f /etc/hosts ]]; then
+    if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+      sed -i "s|^127\.0\.1\.1[[:space:]].*|127.0.1.1\t${mdns_name}.local ${mdns_name}|" /etc/hosts || true
+    else
+      printf '127.0.1.1\t%s.local %s\n' "$mdns_name" "$mdns_name" >> /etc/hosts || true
+    fi
+  fi
+
+  # 3. Publicar servicos _smb._tcp e _http._tcp no Avahi (descoberta automatica no GNOME Nautilus)
+  if [[ -d /etc/avahi/services ]]; then
+    cat > /etc/avahi/services/sambaguard.service <<EOF
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">${mdns_name} (SambaGuard)</name>
+  <service>
+    <type>_smb._tcp</type>
+    <port>445</port>
+  </service>
+  <service>
+    <type>_device-info._tcp</type>
+    <port>0</port>
+    <txt-record>model=RackMac</txt-record>
+  </service>
+  <service>
+    <type>_http._tcp</type>
+    <port>${web_port}</port>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>
+EOF
+    chmod 0644 /etc/avahi/services/sambaguard.service || true
+  fi
+
+  if command -v avahi-set-host-name >/dev/null 2>&1; then
+    avahi-set-host-name "$mdns_name" >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
+      systemctl restart avahi-daemon.service >/dev/null 2>&1 || true
+    fi
+    systemctl reload smbd.service >/dev/null 2>&1 || true
+    systemctl reload nmbd.service >/dev/null 2>&1 || true
+  fi
+
+  # 4. Liberar nova porta no UFW caso firewall esteja ativo
+  if command -v ufw >/dev/null 2>&1; then
+    if ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw allow "${web_port}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+      ufw allow 5353/udp comment "SambaGuard mDNS" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+cmd_restart_panel() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    # Agenda reinicio assincrono para permitir envio da resposta HTTP antes de reiniciar
+    if command -v systemd-run >/dev/null 2>&1; then
+      systemd-run --on-active=1s --unit="sambaguard-restart-$(date +%s)" /usr/bin/systemctl restart sambaguard-web.service >/dev/null 2>&1 || true
+    else
+      nohup sh -c 'sleep 1 && /usr/bin/systemctl restart sambaguard-web.service' >/dev/null 2>&1 &
+    fi
+  fi
+}
+
+SUBCMD="${1:-}"
+shift || true
+
+case "$SUBCMD" in
+  ensure-group)           cmd_ensure_group "$@" ;;
+  sync-user)              cmd_sync_user "$@" ;;
+  set-password)           cmd_set_password "$@" ;;
+  delete-user)            cmd_delete_user "$@" ;;
+  sync-share-dir)         cmd_sync_share_dir "$@" ;;
+  reload-smbd)            cmd_reload_smbd "$@" ;;
+  apply-system-settings)  cmd_apply_system_settings "$@" ;;
+  restart-panel)          cmd_restart_panel "$@" ;;
+  *) die "Subcomando nao permitido: $SUBCMD" ;;
+esac

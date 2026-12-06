@@ -5,7 +5,7 @@ Priority: optional
 Architecture: all
 Installed-Size: @INSTALLED_SIZE@
 Depends: samba (>= 2:4.19), samba-common-bin, acl, nodejs (>= 20.0.0), systemd, adduser, openssl, sudo
-Recommends: ufw
+Recommends: ufw, avahi-daemon
 Maintainer: SambaGuard Maintainers <maintainer@sambaguard.local>
 Homepage: https://github.com/sambaguard/sambaguard-web
 Description: Painel web modular para gerenciamento de servidores Samba

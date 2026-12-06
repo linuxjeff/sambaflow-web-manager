@@ -1,9 +1,15 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, Server, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Lock, Moon, Server, ShieldCheck, Sun } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { isStrongPassword, PasswordStrengthChecklist } from './PasswordStrengthChecklist';
 
-export function LoginView() {
+export function LoginView({
+  darkMode,
+  onToggleTheme,
+}: {
+  darkMode: boolean;
+  onToggleTheme: () => void;
+}) {
   const { status, login, setupInitialAdmin } = useAuth();
   const isSetup = Boolean(status?.requiresInitialSetup);
 
@@ -47,19 +53,32 @@ export function LoginView() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center px-6 py-12">
-      <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-12 items-stretch">
-        {/* Left column: Architectural product summary */}
-        <div className="lg:col-span-6 flex flex-col justify-between py-4">
-          <div>
-            <div className="flex items-center gap-3 text-slate-900 dark:text-white">
-              <div className="h-9 w-9 rounded-lg bg-sky-700 text-white flex items-center justify-center">
-                <Server className="h-5 w-5" />
-              </div>
-              <span className="text-xl font-bold tracking-tight font-display">SambaGuard</span>
-            </div>
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col px-6 py-6 sm:py-10">
+      <div className="mx-auto w-full max-w-5xl flex items-center justify-between mb-6">
+        <div className="flex items-center gap-3 text-slate-900 dark:text-white">
+          <div className="h-9 w-9 rounded-lg bg-sky-700 text-white flex items-center justify-center">
+            <Server className="h-5 w-5" />
+          </div>
+          <span className="text-xl font-bold tracking-tight font-display">SambaGuard</span>
+        </div>
 
-            <h1 className="mt-10 text-3xl sm:text-4xl font-semibold tracking-tight text-slate-900 dark:text-white leading-tight">
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={darkMode ? 'Ativar tema claro' : 'Ativar tema escuro'}
+          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+        >
+          {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-slate-600" />}
+          {darkMode ? 'Tema claro' : 'Tema escuro'}
+        </button>
+      </div>
+
+      <div className="flex-1 flex items-center">
+        <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-12 items-stretch">
+          {/* Left column: Architectural product summary */}
+          <div className="lg:col-span-6 flex flex-col justify-between py-4">
+            <div>
+              <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight text-slate-900 dark:text-white leading-tight">
               Administração centralizada de servidores Samba para Linux moderno.
             </h1>
 
@@ -263,6 +282,7 @@ export function LoginView() {
               </button>
             </form>
           </div>
+        </div>
         </div>
       </div>
     </div>

@@ -6,13 +6,14 @@ import {
   FolderDown,
   FolderOpen,
   HardDrive,
+  HelpCircle,
   KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
-  Package,
   Server,
+  Settings,
   Shield,
   Sun,
   Users,
@@ -52,7 +53,17 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'samba-users', label: 'Usuários e Permissões', icon: Users, requiredPermission: 'users:read' },
   { id: 'logs', label: 'Logs em Tempo Real', icon: Activity, requiredPermission: 'logs:read' },
   { id: 'rbac', label: 'Acesso e Perfis RBAC', icon: Shield, requiredPermission: 'rbac:manage' },
-  { id: 'packaging', label: 'Pacote .deb e Linux', icon: Package, adminOnly: true },
+  {
+    id: 'system-settings',
+    label: 'Configurações do Sistema',
+    icon: Settings,
+    requiredPermission: 'service:control',
+  },
+  {
+    id: 'help',
+    label: 'Ajuda de Conexão',
+    icon: HelpCircle,
+  },
 ];
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -63,7 +74,8 @@ const SECTION_TITLES: Record<NavSection, string> = {
   'samba-users': 'Usuários Samba e Matriz de Acesso',
   logs: 'Monitoramento de Logs em Tempo Real',
   rbac: 'Controle de Acesso, Perfis e Grupos',
-  packaging: 'Empacotamento Debian 13 / Ubuntu 26.04',
+  'system-settings': 'Configurações do Sistema (mDNS e Porta)',
+  help: 'Ajuda para Conectar aos Compartilhamentos',
 };
 
 export function AppShell({

@@ -10,14 +10,25 @@ import { DirectoriesView } from './client/components/directories/DirectoriesView
 import { SambaUsersView } from './client/components/users/SambaUsersView';
 import { LogsView } from './client/components/logs/LogsView';
 import { AccessControlView } from './client/components/rbac/AccessControlView';
-import { PackagingView } from './client/components/packaging/PackagingView';
+import { SystemSettingsView } from './client/components/settings/SystemSettingsView';
+import { ConnectionHelpView } from './client/components/help/ConnectionHelpView';
+
+const THEME_STORAGE_KEY = 'sambaguard_theme';
+
+function readInitialDarkMode(): boolean {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+  } catch {
+    return false;
+  }
+}
 
 function WorkspaceApp() {
   const { user, loading, hasPermission } = useAuth();
   const [section, setSection] = useState<NavSection>('overview');
   const [prefillSharePath, setPrefillSharePath] = useState<string | null>(null);
   const [openFileShareId, setOpenFileShareId] = useState<string | null>(null);
-  const [darkMode, setDarkMode] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(readInitialDarkMode);
 
   const isOperatorOrAdmin =
     hasPermission('shares:read') ||
@@ -26,8 +37,15 @@ function WorkspaceApp() {
     hasPermission('rbac:manage') ||
     hasPermission('directories:browse');
 
+  const toggleTheme = () => setDarkMode((prev) => !prev);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage restrictions
+    }
   }, [darkMode]);
 
   useEffect(() => {
@@ -45,11 +63,11 @@ function WorkspaceApp() {
   }
 
   if (!user) {
-    return <LoginView />;
+    return <LoginView darkMode={darkMode} onToggleTheme={toggleTheme} />;
   }
 
   if (user.passwordChangeRequired) {
-    return <ForcePasswordChangeView />;
+    return <ForcePasswordChangeView darkMode={darkMode} onToggleTheme={toggleTheme} />;
   }
 
   const handleShareDirectory = (fullPath: string) => {
@@ -57,20 +75,24 @@ function WorkspaceApp() {
     setSection('shares');
   };
 
-  const handleOpenShareFiles = (shareId: string) => {
-    setOpenFileShareId(shareId);
+  const handleOpenShareFiles = (shareId?: string) => {
+    setOpenFileShareId(shareId ?? null);
     setSection('files');
   };
 
   const effectiveSection: NavSection =
-    !isOperatorOrAdmin && hasPermission('files:access') ? 'files' : section;
+    !isOperatorOrAdmin && hasPermission('files:access')
+      ? section === 'help'
+        ? 'help'
+        : 'files'
+      : section;
 
   return (
     <AppShell
       activeSection={effectiveSection}
       onSelectSection={setSection}
       darkMode={darkMode}
-      onToggleTheme={() => setDarkMode((prev) => !prev)}
+      onToggleTheme={toggleTheme}
     >
       {effectiveSection === 'overview' && isOperatorOrAdmin && (
         <OverviewView onNavigate={setSection} />
@@ -91,7 +113,14 @@ function WorkspaceApp() {
       {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
       {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
       {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
-      {effectiveSection === 'packaging' && isOperatorOrAdmin && <PackagingView />}
+      {effectiveSection === 'system-settings' && hasPermission('service:control') && (
+        <SystemSettingsView onOpenHelp={() => setSection('help')} />
+      )}
+      {effectiveSection === 'help' && (
+        <ConnectionHelpView
+          onOpenWebFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
+        />
+      )}
     </AppShell>
   );
 }

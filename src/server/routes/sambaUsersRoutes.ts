@@ -9,6 +9,13 @@ import {
 import { type AuthedRequest, requireAuth, requirePermission, revokeSessionsForUser } from '../auth/session.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
+import {
+  deleteOsSambaUser,
+  provisionOsGroup,
+  provisionOsSambaUser,
+  reloadSmbdService,
+  syncOsShareDirectory,
+} from '../samba/osProvisioner.ts';
 import { sanitizePrincipalList, writeSmbConf } from '../samba/smbConfParser.ts';
 
 export const sambaUsersRouter = Router();
@@ -115,7 +122,7 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
   });
 });
 
-sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRequest, res) => {
+sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: AuthedRequest, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const fullName = String(req.body?.fullName || '').trim();
   const primaryGroup = String(req.body?.primaryGroup || 'colaboradores').trim().toLowerCase();
@@ -232,25 +239,54 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), (req: AuthedRe
     }
   });
 
-  const warning = smbConfChanged ? trySyncSmbConf(req.user?.username) : null;
+  const warnings: string[] = [];
+  const osUserRes = await provisionOsSambaUser({
+    username: created.username,
+    enabled: created.enabled,
+    groups: created.groups,
+    password,
+    actor: req.user?.username,
+  });
+  if (osUserRes.warning) warnings.push(osUserRes.warning);
+
+  const smbConfWarn = trySyncSmbConf(req.user?.username);
+  if (smbConfWarn) warnings.push(smbConfWarn);
+
+  if (smbConfChanged) {
+    const updatedState = stateStore.get();
+    for (const share of updatedState.shares) {
+      if (
+        share.validUsers.includes(username) ||
+        share.writeList.includes(username) ||
+        share.readList.includes(username)
+      ) {
+        const aclRes = await syncOsShareDirectory(share, req.user?.username);
+        if (aclRes.warning) warnings.push(aclRes.warning);
+      }
+    }
+  }
+
+  const reloadRes = await reloadSmbdService(req.user?.username);
+  if (reloadRes.warning) warnings.push(reloadRes.warning);
+  const warning = warnings.length > 0 ? warnings.join(' ') : undefined;
 
   logEngine.record({
     source: 'audit',
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.created',
-    message: `Usuário "${username}" (UID ${nextUid}) criado${webAccountLinked ? ' com acesso Web habilitado' : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
+    message: `Usuário "${username}" (UID ${nextUid}) criado no Linux/Samba${webAccountLinked ? ' com acesso Web habilitado' : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   res.status(201).json({
     user: created,
     webAccountLinked,
     loginUsername: username,
-    warning: warning ?? undefined,
+    warning,
   });
 });
 
-sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: AuthedRequest, res) => {
+sambaUsersRouter.put('/users/:id', requirePermission('users:write'), async (req: AuthedRequest, res) => {
   const { id } = req.params;
   const state = stateStore.get();
   const existing = state.sambaUsers.find((u) => u.id === id);
@@ -403,14 +439,43 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
     revokeSessionsForUser(revokedPanelUserId);
   }
 
-  const warning = smbConfChanged ? trySyncSmbConf(req.user?.username) : null;
+  const warnings: string[] = [];
+  const osUserRes = await provisionOsSambaUser({
+    username: existing.username,
+    enabled,
+    groups: groups.length > 0 ? groups : ['colaboradores'],
+    password: newPassword.length > 0 ? newPassword : undefined,
+    actor: req.user?.username,
+  });
+  if (osUserRes.warning) warnings.push(osUserRes.warning);
+
+  if (smbConfChanged) {
+    const smbConfWarn = trySyncSmbConf(req.user?.username);
+    if (smbConfWarn) warnings.push(smbConfWarn);
+
+    const updatedState = stateStore.get();
+    for (const share of updatedState.shares) {
+      if (
+        share.validUsers.includes(existing.username) ||
+        share.writeList.includes(existing.username) ||
+        share.readList.includes(existing.username)
+      ) {
+        const aclRes = await syncOsShareDirectory(share, req.user?.username);
+        if (aclRes.warning) warnings.push(aclRes.warning);
+      }
+    }
+  }
+
+  const reloadRes = await reloadSmbdService(req.user?.username);
+  if (reloadRes.warning) warnings.push(reloadRes.warning);
+  const warning = warnings.length > 0 ? warnings.join(' ') : undefined;
 
   logEngine.record({
     source: 'audit',
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.updated',
-    message: `Conta "${existing.username}" atualizada (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
+    message: `Conta "${existing.username}" atualizada no Linux/Samba (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca obrigatória: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
 
   const refreshed = stateStore.get();
@@ -421,11 +486,11 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), (req: Authe
   res.json({
     user: refreshed.sambaUsers.find((u) => u.id === id),
     webAccountLinked,
-    warning: warning ?? undefined,
+    warning,
   });
 });
 
-sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: AuthedRequest, res) => {
+sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (req: AuthedRequest, res) => {
   const { id } = req.params;
   const state = stateStore.get();
   const existing = state.sambaUsers.find((u) => u.id === id);
@@ -461,7 +526,15 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
     revokeSessionsForUser(removedWebUserId);
   }
 
-  const warning = trySyncSmbConf(req.user?.username);
+  const warnings: string[] = [];
+  const delRes = await deleteOsSambaUser(existing.username, req.user?.username);
+  if (delRes.warning) warnings.push(delRes.warning);
+
+  const smbConfWarn = trySyncSmbConf(req.user?.username);
+  if (smbConfWarn) warnings.push(smbConfWarn);
+
+  const reloadRes = await reloadSmbdService(req.user?.username);
+  if (reloadRes.warning) warnings.push(reloadRes.warning);
 
   logEngine.record({
     source: 'audit',
@@ -471,10 +544,10 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), (req: Au
     message: `Conta Samba "${existing.username}" removida da base pdbedit e das ACLs de compartilhamento.`,
   });
 
-  res.json({ ok: true, warning: warning ?? undefined });
+  res.json({ ok: true, warning: warnings.length > 0 ? warnings.join(' ') : undefined });
 });
 
-sambaUsersRouter.post('/groups', requirePermission('users:write'), (req: AuthedRequest, res) => {
+sambaUsersRouter.post('/groups', requirePermission('users:write'), async (req: AuthedRequest, res) => {
   const name = String(req.body?.name || '').trim().toLowerCase();
   const description = String(req.body?.description || '').trim();
 
@@ -502,6 +575,8 @@ sambaUsersRouter.post('/groups', requirePermission('users:write'), (req: AuthedR
     draft.sambaGroups.push(created);
   });
 
+  const grpRes = await provisionOsGroup(name, req.user?.username);
+
   logEngine.record({
     source: 'audit',
     level: 'audit',
@@ -510,7 +585,7 @@ sambaUsersRouter.post('/groups', requirePermission('users:write'), (req: AuthedR
     message: `Grupo Linux/Samba "@${name}" (GID ${nextGid}) criado.`,
   });
 
-  res.status(201).json({ group: created });
+  res.status(201).json({ group: created, warning: grpRes.warning });
 });
 
 /**
@@ -519,7 +594,7 @@ sambaUsersRouter.post('/groups', requirePermission('users:write'), (req: AuthedR
 sambaUsersRouter.put(
   '/matrix/:shareId',
   requirePermission('permissions:manage'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     const { shareId } = req.params;
     const state = stateStore.get();
     const existing = state.shares.find((s) => s.id === shareId);
@@ -543,8 +618,19 @@ sambaUsersRouter.put(
       target.updatedAt = new Date().toISOString();
     });
 
-    const warning = trySyncSmbConf(req.user?.username);
+    const warnings: string[] = [];
+    const smbConfWarn = trySyncSmbConf(req.user?.username);
+    if (smbConfWarn) warnings.push(smbConfWarn);
+
     const next = stateStore.get();
+    const updatedShare = next.shares.find((s) => s.id === shareId);
+    if (updatedShare) {
+      const aclRes = await syncOsShareDirectory(updatedShare, req.user?.username);
+      if (aclRes.warning) warnings.push(aclRes.warning);
+    }
+
+    const reloadRes = await reloadSmbdService(req.user?.username);
+    if (reloadRes.warning) warnings.push(reloadRes.warning);
 
     logEngine.record({
       source: 'audit',
@@ -555,6 +641,9 @@ sambaUsersRouter.put(
       message: `Matriz de acesso de [${existing.name}] atualizada (${validUsers.length} válidos, ${writeList.length} escrita, ${adminUsers.length} admin).`,
     });
 
-    res.json({ share: next.shares.find((s) => s.id === shareId), warning: warning ?? undefined });
+    res.json({
+      share: updatedShare,
+      warning: warnings.length > 0 ? warnings.join(' ') : undefined,
+    });
   }
 );

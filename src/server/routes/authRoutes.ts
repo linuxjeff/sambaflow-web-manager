@@ -17,6 +17,7 @@ import {
   revokeSessionsForUser,
 } from '../auth/session.ts';
 import { logEngine } from '../samba/logWatcher.ts';
+import { syncOsSambaPassword } from '../samba/osProvisioner.ts';
 
 export const authRouter = Router();
 
@@ -279,7 +280,7 @@ authRouter.post('/logout', requireAuthAllowPasswordChange, (req: AuthedRequest, 
   res.json({ ok: true });
 });
 
-authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
+authRouter.post('/change-password', requireAuthAllowPasswordChange, async (req: AuthedRequest, res) => {
   if (!req.user || req.user.id === 'env-super-admin') {
     res.status(400).json({
       error: 'A senha definida via variável de ambiente deve ser alterada no arquivo de ambiente do servidor.',
@@ -310,6 +311,8 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: Authed
 
   const now = new Date().toISOString();
   const nextHash = hashPassword(newPassword);
+  let hasSambaAccount = false;
+
   stateStore.update((draft) => {
     const target = draft.panelUsers.find((u) => u.id === stored.id);
     if (target) {
@@ -321,10 +324,17 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: Authed
       (su) => su.username.toLowerCase() === stored.username.toLowerCase()
     );
     if (matchingSamba) {
+      hasSambaAccount = true;
       matchingSamba.mustChangePassword = false;
       matchingSamba.passwordLastSet = now;
     }
   });
+
+  let warning: string | undefined;
+  if (hasSambaAccount) {
+    const smbRes = await syncOsSambaPassword(stored.username, newPassword, stored.username);
+    if (smbRes.warning) warning = smbRes.warning;
+  }
 
   revokeSessionsForUser(stored.id);
   const newToken = createSession(stored.id, false);
@@ -338,8 +348,8 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, (req: Authed
     username: stored.username,
     clientIp: req.ip,
     action: 'auth.password_changed',
-    message: `Senha da conta "${stored.username}" atualizada com sucesso (próxima expiração: ${authUser.passwordMaxAgeDays > 0 ? `${authUser.passwordMaxAgeDays} dias` : 'sem expiração'}).`,
+    message: `Senha da conta "${stored.username}" atualizada com sucesso${hasSambaAccount ? ' (Web + Samba/SMB)' : ''} (próxima expiração: ${authUser.passwordMaxAgeDays > 0 ? `${authUser.passwordMaxAgeDays} dias` : 'sem expiração'}).`,
   });
 
-  res.json({ ok: true, token: newToken, user: authUser });
+  res.json({ ok: true, token: newToken, user: authUser, warning });
 });

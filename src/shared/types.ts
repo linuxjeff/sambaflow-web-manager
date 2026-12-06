@@ -287,3 +287,31 @@ export interface SystemOverview {
     activeSessions: number;
   };
 }
+
+export interface SystemSettings {
+  mdnsName: string;
+  webPort: number;
+  activePort: number;
+  restartRequired: boolean;
+  avahiInstalled: boolean;
+  avahiActive: boolean;
+  mode: 'system' | 'sandbox';
+  updatedAt: string;
+}
+
+export interface ConnectionGuideInfo {
+  mdnsName: string;
+  mdnsHost: string;
+  workgroup: string;
+  webPort: number;
+  serverLanIps: string[];
+  username: string;
+  shares: Array<{
+    id: string;
+    name: string;
+    comment: string;
+    access: 'read' | 'write';
+  }>;
+}
+
+

@@ -7,6 +7,11 @@ import { getActiveSessionCount } from '../auth/session.ts';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from './logWatcher.ts';
+import {
+  provisionOsGroup,
+  reloadSmbdService,
+  syncOsShareDirectory,
+} from './osProvisioner.ts';
 import { serializeSmbConf, writeSmbConf } from './smbConfParser.ts';
 
 const execFileAsync = promisify(execFile);
@@ -140,14 +145,23 @@ export async function validateAndSyncSmbConf(actorUsername: string): Promise<{
   const configText = writeSmbConf(state.globalConfig, state.shares);
 
   if (serverConfig.mode === 'system') {
+    for (const grp of state.sambaGroups) {
+      await provisionOsGroup(grp.name, actorUsername);
+    }
+    for (const share of state.shares) {
+      if (share.enabled) {
+        await syncOsShareDirectory(share, actorUsername);
+      }
+    }
     try {
       const { stdout, stderr } = await execFileAsync('testparm', ['-s', serverConfig.smbConfPath]);
+      await reloadSmbdService(actorUsername);
       logEngine.record({
         source: 'audit',
         level: 'audit',
         username: actorUsername,
         action: 'smbconf.validated',
-        message: `Configuração ${serverConfig.smbConfPath} validada via testparm sem erros.`,
+        message: `Configuração ${serverConfig.smbConfPath} validada via testparm e recarregada no smbd sem erros.`,
       });
       return {
         valid: true,
