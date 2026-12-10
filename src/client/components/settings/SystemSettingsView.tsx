@@ -11,16 +11,22 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldCheck,
 } from 'lucide-react';
 import type { SystemSettings } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 
-const PORT_PRESETS = [
-  { port: 3000, label: '3000 (padrão)' },
+const HTTP_PORT_PRESETS = [
+  { port: 80, label: '80 (padrão)' },
   { port: 8080, label: '8080' },
+  { port: 3000, label: '3000' },
+];
+
+const HTTPS_PORT_PRESETS = [
+  { port: 443, label: '443 (padrão)' },
   { port: 8443, label: '8443' },
-  { port: 80, label: '80 (HTTP)' },
+  { port: 9443, label: '9443' },
 ];
 
 function sanitizeMdnsDraft(raw: string): string {
@@ -32,11 +38,22 @@ function sanitizeMdnsDraft(raw: string): string {
     .slice(0, 63);
 }
 
-export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) {
+function isValidPortValue(num: number): boolean {
+  return Number.isInteger(num) && (num === 80 || num === 443 || (num >= 1024 && num <= 65535));
+}
+
+export function SystemSettingsView({
+  onOpenHelp,
+  onOpenTls,
+}: {
+  onOpenHelp?: () => void;
+  onOpenTls?: () => void;
+}) {
   const { token } = useAuth();
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [mdnsName, setMdnsName] = useState('');
-  const [webPort, setWebPort] = useState('3000');
+  const [webPort, setWebPort] = useState('80');
+  const [httpsPort, setHttpsPort] = useState('443');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -52,6 +69,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
       setSettings(res.settings);
       setMdnsName(res.settings.mdnsName);
       setWebPort(String(res.settings.webPort));
+      setHttpsPort(String(res.settings.httpsPort));
     } catch (err) {
       setNotice({
         kind: 'err',
@@ -73,20 +91,24 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
   };
 
   const cleanPreviewHost = sanitizeMdnsDraft(mdnsName).replace(/^-+|-+$/g, '') || 'sambaguard';
-  const parsedPort = Number(webPort);
-  const validPortPreview =
-    Number.isInteger(parsedPort) &&
-    (parsedPort === 80 || parsedPort === 443 || (parsedPort >= 1024 && parsedPort <= 65535))
-      ? parsedPort
-      : settings?.webPort ?? 3000;
+  const parsedHttpPort = Number(webPort);
+  const validHttpPreview = isValidPortValue(parsedHttpPort)
+    ? parsedHttpPort
+    : settings?.webPort ?? 80;
+  const parsedHttpsPort = Number(httpsPort);
+  const validHttpsPreview = isValidPortValue(parsedHttpsPort)
+    ? parsedHttpsPort
+    : settings?.httpsPort ?? 443;
 
+  const tlsActive = Boolean(settings?.tlsEnabled);
   const smbUri = `smb://${cleanPreviewHost}.local`;
-  const webUri =
-    validPortPreview === 80
+  const webUri = tlsActive
+    ? validHttpsPreview === 443
+      ? `https://${cleanPreviewHost}.local`
+      : `https://${cleanPreviewHost}.local:${validHttpsPreview}`
+    : validHttpPreview === 80
       ? `http://${cleanPreviewHost}.local`
-      : validPortPreview === 443
-        ? `https://${cleanPreviewHost}.local`
-        : `http://${cleanPreviewHost}.local:${validPortPreview}`;
+      : `http://${cleanPreviewHost}.local:${validHttpPreview}`;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,14 +125,20 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
       return;
     }
 
-    const numericPort = Number(webPort);
-    const portAllowed =
-      Number.isInteger(numericPort) &&
-      (numericPort === 80 || numericPort === 443 || (numericPort >= 1024 && numericPort <= 65535));
-    if (!portAllowed) {
+    const numericHttpPort = Number(webPort);
+    if (!isValidPortValue(numericHttpPort)) {
       setNotice({
         kind: 'err',
-        text: 'A porta do servidor web deve ser 80, 443 ou um número entre 1024 e 65535.',
+        text: 'A porta HTTP deve ser 80, 443 ou um número entre 1024 e 65535.',
+      });
+      return;
+    }
+
+    const numericHttpsPort = Number(httpsPort);
+    if (!isValidPortValue(numericHttpsPort)) {
+      setNotice({
+        kind: 'err',
+        text: 'A porta HTTPS deve ser 443, 80 ou um número entre 1024 e 65535.',
       });
       return;
     }
@@ -124,20 +152,24 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
           token,
           body: {
             mdnsName: cleanedMdns,
-            webPort: numericPort,
+            webPort: numericHttpPort,
+            httpsPort: numericHttpsPort,
           },
         }
       );
       setSettings(res.settings);
       setMdnsName(res.settings.mdnsName);
       setWebPort(String(res.settings.webPort));
+      setHttpsPort(String(res.settings.httpsPort));
+      const targetPort = res.settings.tlsEnabled ? res.settings.httpsPort : res.settings.webPort;
+      const targetProto = res.settings.tlsEnabled ? 'HTTPS' : 'HTTP';
       setNotice({
         kind: res.warning ? 'warn' : 'ok',
         text: res.warning
           ? res.warning
           : res.settings.restartRequired
-            ? `Configurações salvas! Reinicie o serviço sambaguard-web para ativar a nova porta ${res.settings.webPort}.`
-            : `Configurações aplicadas: mDNS "${res.settings.mdnsName}.local" e porta ${res.settings.webPort}.`,
+            ? `Configurações salvas! Reinicie o serviço sambaguard-web para ativar ${targetProto} na porta ${targetPort}.`
+            : `Configurações aplicadas: mDNS "${res.settings.mdnsName}.local", HTTP ${res.settings.webPort} e HTTPS ${res.settings.httpsPort}.`,
       });
     } catch (err) {
       setNotice({
@@ -156,6 +188,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
     try {
       const res = await apiRequest<{
         ok: boolean;
+        targetProtocol: 'http' | 'https';
         targetPort: number;
         mdnsName: string;
         warning?: string;
@@ -165,11 +198,12 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
       });
 
       const currentHost = window.location.hostname || `${res.mdnsName}.local`;
-      const protocol = res.targetPort === 443 ? 'https:' : window.location.protocol;
-      const targetUrl =
-        res.targetPort === 80 || res.targetPort === 443
-          ? `${protocol}//${currentHost}`
-          : `${protocol}//${currentHost}:${res.targetPort}`;
+      const isDefault =
+        (res.targetProtocol === 'http' && res.targetPort === 80) ||
+        (res.targetProtocol === 'https' && res.targetPort === 443);
+      const targetUrl = isDefault
+        ? `${res.targetProtocol}://${currentHost}`
+        : `${res.targetProtocol}://${currentHost}:${res.targetPort}`;
 
       if (res.warning) {
         setNotice({ kind: 'warn', text: res.warning });
@@ -177,7 +211,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
         setRestartScheduledUrl(targetUrl);
         setNotice({
           kind: 'ok',
-          text: `Reinício agendado! Aguarde alguns segundos e acesse o painel na porta ${res.targetPort}.`,
+          text: `Reinício agendado! Aguarde alguns segundos e acesse o painel em ${res.targetProtocol.toUpperCase()} na porta ${res.targetPort}.`,
         });
       }
     } catch (err) {
@@ -199,6 +233,9 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
     );
   }
 
+  const targetProtoLabel = settings?.tlsEnabled ? 'HTTPS' : 'HTTP';
+  const targetPortValue = settings?.tlsEnabled ? settings.httpsPort : settings?.webPort;
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -207,7 +244,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
             Configurações do Sistema
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Defina o nome de descoberta mDNS na rede local (.local) e a porta HTTP do painel SambaGuard.
+            Defina o nome de descoberta mDNS na rede local (.local) e as portas padrão HTTP (80) e HTTPS (443) do SambaGuard.
           </p>
         </div>
         <button
@@ -252,7 +289,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
       {restartScheduledUrl && (
         <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50 dark:bg-sky-950/40 p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="text-sm text-sky-900 dark:text-sky-200">
-            <div className="font-semibold">Serviço reiniciando na nova porta</div>
+            <div className="font-semibold">Serviço reiniciando no novo endereço</div>
             <div className="text-xs mt-0.5 text-sky-700 dark:text-sky-300">
               Abra o novo endereço abaixo após 2 a 3 segundos:
             </div>
@@ -398,37 +435,61 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
           )}
         </section>
 
-        {/* Card 2: Web Port */}
+        {/* Card 2: HTTP & HTTPS Ports */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-          <div className="flex items-start justify-between gap-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-3">
               <div className="h-9 w-9 rounded-lg bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-400 flex items-center justify-center shrink-0">
                 <Network className="h-4 w-4" />
               </div>
               <div>
                 <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Porta do Servidor Web
+                  Portas do Servidor Web (HTTP e HTTPS)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Define em qual porta TCP o painel SambaGuard escuta conexões do navegador.
+                  Padrão: HTTP na porta <strong>80</strong> e HTTPS na porta <strong>443</strong>. Quando um certificado HTTPS é instalado, a porta HTTP é desativada automaticamente.
                 </p>
               </div>
             </div>
 
             {settings && (
               <span className="text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                Ativa agora: <strong className="text-slate-900 dark:text-white">{settings.activePort}</strong>
+                Em execução:{' '}
+                <strong className="text-slate-900 dark:text-white">
+                  {settings.activeProtocol.toUpperCase()} :{settings.activePort}
+                </strong>
               </span>
             )}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-            <div>
+          {tlsActive && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/80 dark:bg-emerald-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  <strong>HTTPS ativo:</strong> o acesso HTTP foi desativado automaticamente. O servidor utiliza exclusivamente a porta HTTPS <strong>{settings?.httpsPort}</strong>.
+                </span>
+              </div>
+              {onOpenTls && (
+                <button
+                  type="button"
+                  onClick={onOpenTls}
+                  className="font-semibold underline underline-offset-2 whitespace-nowrap"
+                >
+                  Gerenciar certificado
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
+            {/* HTTP Port */}
+            <div className={tlsActive ? 'opacity-70' : ''}>
               <label
                 htmlFor="sys-web-port"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                Número da porta TCP
+                Porta HTTP {tlsActive ? '(desativada enquanto HTTPS estiver ativo)' : '(padrão: 80)'}
               </label>
               <input
                 id="sys-web-port"
@@ -441,7 +502,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
                 className="mt-1.5 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
               />
               <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {PORT_PRESETS.map((preset) => (
+                {HTTP_PORT_PRESETS.map((preset) => (
                   <button
                     key={preset.port}
                     type="button"
@@ -458,27 +519,67 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
-              <div className="font-medium text-slate-800 dark:text-slate-200">
-                Como a alteração de porta é aplicada
+            {/* HTTPS Port */}
+            <div>
+              <label
+                htmlFor="sys-https-port"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Porta HTTPS {tlsActive ? '(ativa — modo exclusivo)' : '(padrão: 443)'}
+              </label>
+              <input
+                id="sys-https-port"
+                type="number"
+                required
+                min={80}
+                max={65535}
+                value={httpsPort}
+                onChange={(e) => setHttpsPort(e.target.value)}
+                className="mt-1.5 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+              />
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {HTTPS_PORT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.port}
+                    type="button"
+                    onClick={() => setHttpsPort(String(preset.port))}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      Number(httpsPort) === preset.port
+                        ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
-              <p>
-                Ao salvar, o SambaGuard grava a nova porta em <span className="font-mono">/etc/sambaguard/sambaguard.env</span>, atualiza o anúncio mDNS e libera a regra no UFW (se ativo).
-              </p>
-              <p>
-                Depois de salvar uma porta diferente da atual, clique em <strong>Reiniciar serviço na nova porta</strong> abaixo.
-              </p>
             </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
+            <p className="max-w-xl">
+              Ao salvar, o SambaGuard grava as portas em <span className="font-mono">/etc/sambaguard/sambaguard.env</span>, atualiza o serviço mDNS (<span className="font-mono">_http._tcp</span> ou <span className="font-mono">_https._tcp</span>) e ajusta automaticamente o firewall UFW.
+            </p>
+            {onOpenTls && !tlsActive && (
+              <button
+                type="button"
+                onClick={onOpenTls}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                Configurar Certificado HTTPS
+              </button>
+            )}
           </div>
 
           {settings?.restartRequired && (
             <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs text-amber-900 dark:text-amber-200">
                 <div className="font-semibold">
-                  Reinício pendente para ativar a porta {settings.webPort}
+                  Reinício pendente para ativar {targetProtoLabel} na porta {targetPortValue}
                 </div>
                 <div className="mt-0.5 text-amber-800 dark:text-amber-300">
-                  O servidor ainda está respondendo na porta {settings.activePort}. Reinicie o serviço para aplicar a troca.
+                  O servidor ainda está respondendo em {settings.activeProtocol.toUpperCase()} na porta {settings.activePort}. Reinicie o serviço para aplicar a troca.
                 </div>
               </div>
               <button
@@ -488,7 +589,7 @@ export function SystemSettingsView({ onOpenHelp }: { onOpenHelp?: () => void }) 
                 className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                {restarting ? 'Reiniciando...' : `Reiniciar serviço na porta ${settings.webPort}`}
+                {restarting ? 'Reiniciando...' : `Reiniciar em ${targetProtoLabel} :${targetPortValue}`}
               </button>
             </div>
           )}

@@ -79,7 +79,7 @@ authRouter.post('/setup', (req, res) => {
       fullName,
       email,
       profileId: 'profile-super-admin',
-      groupIds: ['group-infra-linux'],
+      groupIds: [],
       active: true,
       mustChangePassword: false,
       passwordMaxAgeDays: DEFAULT_PASSWORD_MAX_AGE_DAYS,

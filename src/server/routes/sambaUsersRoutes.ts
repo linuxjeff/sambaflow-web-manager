@@ -125,12 +125,14 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
 sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: AuthedRequest, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const fullName = String(req.body?.fullName || '').trim();
-  const primaryGroup = String(req.body?.primaryGroup || 'colaboradores').trim().toLowerCase();
+  const primaryGroup = String(req.body?.primaryGroup || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const enableWebAccess = req.body?.enableWebAccess !== false;
   const requestedGroups: string[] = Array.isArray(req.body?.groups)
     ? req.body.groups.map((g: unknown) => String(g).trim().toLowerCase())
-    : [primaryGroup];
+    : primaryGroup
+      ? [primaryGroup]
+      : [];
 
   if (!UNIX_NAME_RE.test(username)) {
     res.status(400).json({
@@ -169,7 +171,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
 
   const validGroupNames = new Set(state.sambaGroups.map((g) => g.name));
   const groups = Array.from(
-    new Set([primaryGroup, ...requestedGroups].filter((g) => validGroupNames.has(g)))
+    new Set([primaryGroup, ...requestedGroups].filter((g) => g && validGroupNames.has(g)))
   );
   const nextUid = Math.max(1000, ...state.sambaUsers.map((u) => u.unixUid)) + 1;
   const now = new Date().toISOString();
@@ -179,8 +181,8 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
     username,
     fullName,
     unixUid: nextUid,
-    primaryGroup: groups[0] ?? 'colaboradores',
-    groups: groups.length > 0 ? groups : ['colaboradores'],
+    primaryGroup: groups[0] ?? 'sambashare',
+    groups,
     enabled: true,
     homeDir: `/home/${username}`,
     createdAt: now,
@@ -243,7 +245,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
   const osUserRes = await provisionOsSambaUser({
     username: created.username,
     enabled: created.enabled,
-    groups: created.groups,
+    groups: created.groups.length > 0 ? created.groups : ['sambashare'],
     password,
     actor: req.user?.username,
   });
@@ -443,7 +445,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), async (req:
   const osUserRes = await provisionOsSambaUser({
     username: existing.username,
     enabled,
-    groups: groups.length > 0 ? groups : ['colaboradores'],
+    groups: groups.length > 0 ? groups : ['sambashare'],
     password: newPassword.length > 0 ? newPassword : undefined,
     actor: req.user?.username,
   });

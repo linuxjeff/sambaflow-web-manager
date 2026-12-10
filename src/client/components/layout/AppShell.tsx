@@ -15,6 +15,7 @@ import {
   Server,
   Settings,
   Shield,
+  ShieldCheck,
   Sun,
   Users,
   X,
@@ -54,6 +55,12 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'logs', label: 'Logs em Tempo Real', icon: Activity, requiredPermission: 'logs:read' },
   { id: 'rbac', label: 'Acesso e Perfis RBAC', icon: Shield, requiredPermission: 'rbac:manage' },
   {
+    id: 'tls',
+    label: 'Certificado HTTPS',
+    icon: ShieldCheck,
+    requiredPermission: 'service:control',
+  },
+  {
     id: 'system-settings',
     label: 'Configurações do Sistema',
     icon: Settings,
@@ -74,7 +81,8 @@ const SECTION_TITLES: Record<NavSection, string> = {
   'samba-users': 'Usuários Samba e Matriz de Acesso',
   logs: 'Monitoramento de Logs em Tempo Real',
   rbac: 'Controle de Acesso, Perfis e Grupos',
-  'system-settings': 'Configurações do Sistema (mDNS e Porta)',
+  tls: 'Certificado HTTPS / TLS',
+  'system-settings': 'Configurações do Sistema (mDNS e Portas)',
   help: 'Ajuda para Conectar aos Compartilhamentos',
 };
 

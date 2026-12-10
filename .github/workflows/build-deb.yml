@@ -15,6 +15,9 @@ jobs:
   build-deb:
     name: Build sambaguard-web (.deb)
     runs-on: ubuntu-latest
+    outputs:
+      deb_version: ${{ steps.version.outputs.deb_version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,11 +42,17 @@ jobs:
         id: version
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "deb_version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+            DEB_VER="${GITHUB_REF#refs/tags/v}"
+            REL_TAG="${GITHUB_REF#refs/tags/}"
           else
             BASE_VER="$(node -p "require('./package.json').version")"
-            echo "deb_version=${BASE_VER}+git.${GITHUB_RUN_NUMBER}.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            MAJOR_MINOR="$(printf '%s' "${BASE_VER}" | cut -d. -f1,2)"
+            DEB_VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+            REL_TAG="v${DEB_VER}"
           fi
+          echo "deb_version=${DEB_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Versao automatica resolvida: ${DEB_VER} (tag: ${REL_TAG})"
 
       - name: Build .deb package
         env:
@@ -179,7 +188,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release (.deb)
     needs: [build-deb, verify-debian-13, verify-ubuntu-2604]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - name: Download .deb artifact
@@ -191,6 +200,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.build-deb.outputs.release_tag }}
+          name: SambaGuard ${{ needs.build-deb.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           generate_release_notes: true
           files: |
             dist-deb/*.deb

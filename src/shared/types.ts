@@ -288,9 +288,26 @@ export interface SystemOverview {
   };
 }
 
+export interface TlsCertificateInfo {
+  enabled: boolean;
+  mode: 'none' | 'custom' | 'self-signed';
+  hasFiles: boolean;
+  commonName: string | null;
+  subject: string | null;
+  issuer: string | null;
+  subjectAltName: string | null;
+  validFrom: string | null;
+  validTo: string | null;
+  fingerprint256: string | null;
+  updatedAt: string | null;
+}
+
 export interface SystemSettings {
   mdnsName: string;
   webPort: number;
+  httpsPort: number;
+  tlsEnabled: boolean;
+  activeProtocol: 'http' | 'https';
   activePort: number;
   restartRequired: boolean;
   avahiInstalled: boolean;
@@ -304,6 +321,8 @@ export interface ConnectionGuideInfo {
   mdnsHost: string;
   workgroup: string;
   webPort: number;
+  httpsPort: number;
+  tlsEnabled: boolean;
   serverLanIps: string[];
   username: string;
   shares: Array<{
@@ -313,5 +332,6 @@ export interface ConnectionGuideInfo {
     access: 'read' | 'write';
   }>;
 }
+
 
 

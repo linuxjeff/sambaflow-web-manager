@@ -18,15 +18,9 @@ case "$1" in
       usermod -aG adm sambaguard || true
     fi
 
-    # 1b. Garantir grupos POSIX padrao usados pelos compartilhamentos iniciais
-    for grp in colaboradores financeiro engenharia ti-infra; do
-      if ! getent group "$grp" >/dev/null 2>&1; then
-        groupadd --force "$grp" || true
-      fi
-    done
-
-    # 2. Preparar diretorios de estado, configuracao, logs e raiz de compartilhamentos
+    # 2. Preparar diretorios de estado, certificados TLS, configuracao, logs e raiz de compartilhamentos
     install -d -o sambaguard -g sambaguard -m 0750 /var/lib/sambaguard
+    install -d -o sambaguard -g sambaguard -m 0700 /var/lib/sambaguard/tls
     chown -R sambaguard:sambaguard /var/lib/sambaguard
     install -d -o root -g sambaguard -m 0750 /etc/sambaguard
     install -d -o root -g sambashare -m 2775 /srv/samba
@@ -45,10 +39,16 @@ case "$1" in
       setfacl -m u:sambaguard:rwx /srv/samba || true
     fi
 
-    # 4. Garantir arquivo de ambiente com SESSION_SECRET criptografico unico
+    # 4. Garantir arquivo de ambiente com SESSION_SECRET criptografico unico e portas padrao
     ENV_FILE="/etc/sambaguard/sambaguard.env"
     if [ ! -f "$ENV_FILE" ]; then
       cp /usr/share/sambaguard-web/sambaguard.env.default "$ENV_FILE"
+    fi
+    if ! grep -q '^HTTPS_PORT=' "$ENV_FILE"; then
+      printf '\nHTTPS_PORT=443\n' >> "$ENV_FILE"
+    fi
+    if ! grep -q '^TLS_ENABLED=' "$ENV_FILE"; then
+      printf 'TLS_ENABLED=false\n' >> "$ENV_FILE"
     fi
     if ! grep -q '^SESSION_SECRET=.\+' "$ENV_FILE"; then
       GENERATED_SECRET="$(openssl rand -hex 32)"
@@ -76,9 +76,19 @@ case "$1" in
 
     # 5b. Publicar servico mDNS inicial no Avahi (descoberta no GNOME Nautilus) se instalado
     ACTIVE_PORT="$(grep -E '^PORT=[0-9]+' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
-    [ -n "$ACTIVE_PORT" ] || ACTIVE_PORT="3000"
+    [ -n "$ACTIVE_PORT" ] || ACTIVE_PORT="80"
+    ACTIVE_HTTPS_PORT="$(grep -E '^HTTPS_PORT=[0-9]+' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+    [ -n "$ACTIVE_HTTPS_PORT" ] || ACTIVE_HTTPS_PORT="443"
+    TLS_STATE="$(grep -E '^TLS_ENABLED=' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
     if [ -d /etc/avahi/services ] && [ ! -f /etc/avahi/services/sambaguard.service ]; then
       HOST_SHORT="$(hostname -s 2>/dev/null || echo sambaguard)"
+      if [ "$TLS_STATE" = "true" ]; then
+        WEB_SVC_TYPE="_https._tcp"
+        WEB_SVC_PORT="$ACTIVE_HTTPS_PORT"
+      else
+        WEB_SVC_TYPE="_http._tcp"
+        WEB_SVC_PORT="$ACTIVE_PORT"
+      fi
       cat > /etc/avahi/services/sambaguard.service <<EOF
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
@@ -89,8 +99,8 @@ case "$1" in
     <port>445</port>
   </service>
   <service>
-    <type>_http._tcp</type>
-    <port>${ACTIVE_PORT}</port>
+    <type>${WEB_SVC_TYPE}</type>
+    <port>${WEB_SVC_PORT}</port>
     <txt-record>path=/</txt-record>
   </service>
 </service-group>
@@ -117,7 +127,11 @@ EOF
     if command -v ufw >/dev/null 2>&1; then
       if ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow Samba >/dev/null 2>&1 || true
-        ufw allow "${ACTIVE_PORT}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+        if [ "$TLS_STATE" = "true" ]; then
+          ufw allow "${ACTIVE_HTTPS_PORT}/tcp" comment "SambaGuard HTTPS" >/dev/null 2>&1 || true
+        else
+          ufw allow "${ACTIVE_PORT}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+        fi
         ufw allow 5353/udp comment "SambaGuard mDNS" >/dev/null 2>&1 || true
       fi
     fi

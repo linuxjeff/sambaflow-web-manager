@@ -153,7 +153,7 @@ export function SambaUsersView() {
   const [uConfirmPassword, setUConfirmPassword] = useState('');
   const [showUserPassword, setShowUserPassword] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
-  const [uGroups, setUGroups] = useState<string[]>(['colaboradores']);
+  const [uGroups, setUGroups] = useState<string[]>([]);
   const [uEnabled, setUEnabled] = useState(true);
   const [uPasswordMaxAgeDays, setUPasswordMaxAgeDays] = useState(30);
   const [uMustChangePassword, setUMustChangePassword] = useState(true);
@@ -215,7 +215,7 @@ export function SambaUsersView() {
     setUConfirmPassword('');
     setShowUserPassword(false);
     setModalError(null);
-    setUGroups([groups[0]?.name || 'colaboradores']);
+    setUGroups(groups[0]?.name ? [groups[0].name] : []);
     setUEnabled(true);
     setUPasswordMaxAgeDays(30);
     setUMustChangePassword(true);

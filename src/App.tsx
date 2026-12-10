@@ -11,6 +11,7 @@ import { SambaUsersView } from './client/components/users/SambaUsersView';
 import { LogsView } from './client/components/logs/LogsView';
 import { AccessControlView } from './client/components/rbac/AccessControlView';
 import { SystemSettingsView } from './client/components/settings/SystemSettingsView';
+import { TlsCertificateView } from './client/components/tls/TlsCertificateView';
 import { ConnectionHelpView } from './client/components/help/ConnectionHelpView';
 
 const THEME_STORAGE_KEY = 'sambaguard_theme';
@@ -113,8 +114,14 @@ function WorkspaceApp() {
       {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
       {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
       {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
+      {effectiveSection === 'tls' && hasPermission('service:control') && (
+        <TlsCertificateView onOpenSettings={() => setSection('system-settings')} />
+      )}
       {effectiveSection === 'system-settings' && hasPermission('service:control') && (
-        <SystemSettingsView onOpenHelp={() => setSection('help')} />
+        <SystemSettingsView
+          onOpenHelp={() => setSection('help')}
+          onOpenTls={() => setSection('tls')}
+        />
       )}
       {effectiveSection === 'help' && (
         <ConnectionHelpView

@@ -44,7 +44,7 @@ cmd_ensure_group() {
 cmd_sync_user() {
   local username="${1:-}"
   local enabled="${2:-1}"
-  local groups_csv="${3:-colaboradores}"
+  local groups_csv="${3:-sambashare}"
   local has_password="${4:-0}"
 
   validate_unix_name "$username"
@@ -60,8 +60,8 @@ cmd_sync_user() {
     valid_groups+=("$g")
   done
   if [[ "${#valid_groups[@]}" -eq 0 ]]; then
-    ensure_group "colaboradores"
-    valid_groups=("colaboradores")
+    ensure_group "sambashare"
+    valid_groups=("sambashare")
   fi
 
   local primary_group="${valid_groups[0]}"
@@ -114,12 +114,12 @@ cmd_set_password() {
   [[ -n "$pwd" ]] || die "Senha vazia recebida via stdin."
 
   if ! id -u "$username" >/dev/null 2>&1; then
-    ensure_group "colaboradores"
+    ensure_group "sambashare"
     useradd \
       --no-create-home \
       --home-dir "/nonexistent" \
       --shell /usr/sbin/nologin \
-      --gid "colaboradores" \
+      --gid "sambashare" \
       --comment "SambaGuard SMB User" \
       "$username"
   fi
@@ -207,21 +207,43 @@ cmd_reload_smbd() {
 
 cmd_apply_system_settings() {
   local mdns_name="${1:-}"
-  local web_port="${2:-}"
+  local web_port="${2:-80}"
+  local https_port="${3:-443}"
+  local tls_enabled="${4:-0}"
 
   [[ "$mdns_name" =~ $HOSTNAME_RE ]] || die "Nome mDNS invalido: $mdns_name"
-  [[ "$web_port" =~ ^[0-9]{2,5}$ ]] || die "Porta invalida: $web_port"
+  [[ "$web_port" =~ ^[0-9]{2,5}$ ]] || die "Porta HTTP invalida: $web_port"
   if [[ "$web_port" -ne 80 && "$web_port" -ne 443 && ( "$web_port" -lt 1024 || "$web_port" -gt 65535 ) ]]; then
-    die "Porta fora da faixa permitida (80, 443 ou 1024-65535)."
+    die "Porta HTTP fora da faixa permitida (80, 443 ou 1024-65535)."
+  fi
+  [[ "$https_port" =~ ^[0-9]{2,5}$ ]] || die "Porta HTTPS invalida: $https_port"
+  if [[ "$https_port" -ne 80 && "$https_port" -ne 443 && ( "$https_port" -lt 1024 || "$https_port" -gt 65535 ) ]]; then
+    die "Porta HTTPS fora da faixa permitida (80, 443 ou 1024-65535)."
+  fi
+  [[ "$tls_enabled" == "0" || "$tls_enabled" == "1" ]] || die "Parametro tls_enabled invalido."
+
+  local tls_bool="false"
+  if [[ "$tls_enabled" == "1" ]]; then
+    tls_bool="true"
   fi
 
-  # 1. Atualizar PORT no arquivo /etc/sambaguard/sambaguard.env preservando SESSION_SECRET
+  # 1. Atualizar PORT, HTTPS_PORT e TLS_ENABLED em /etc/sambaguard/sambaguard.env preservando SESSION_SECRET
   local env_file="/etc/sambaguard/sambaguard.env"
   if [[ -f "$env_file" ]]; then
     if grep -q '^PORT=' "$env_file"; then
       sed -i "s|^PORT=.*|PORT=${web_port}|" "$env_file"
     else
       printf '\nPORT=%s\n' "$web_port" >> "$env_file"
+    fi
+    if grep -q '^HTTPS_PORT=' "$env_file"; then
+      sed -i "s|^HTTPS_PORT=.*|HTTPS_PORT=${https_port}|" "$env_file"
+    else
+      printf 'HTTPS_PORT=%s\n' "$https_port" >> "$env_file"
+    fi
+    if grep -q '^TLS_ENABLED=' "$env_file"; then
+      sed -i "s|^TLS_ENABLED=.*|TLS_ENABLED=${tls_bool}|" "$env_file"
+    else
+      printf 'TLS_ENABLED=%s\n' "$tls_bool" >> "$env_file"
     fi
     chown sambaguard:sambaguard "$env_file" || true
     chmod 0600 "$env_file" || true
@@ -239,7 +261,13 @@ cmd_apply_system_settings() {
     fi
   fi
 
-  # 3. Publicar servicos _smb._tcp e _http._tcp no Avahi (descoberta automatica no GNOME Nautilus)
+  # 3. Publicar servicos _smb._tcp e _https._tcp (ou _http._tcp quando TLS desativado) no Avahi
+  local web_svc_type="_http._tcp"
+  local web_svc_port="$web_port"
+  if [[ "$tls_enabled" == "1" ]]; then
+    web_svc_type="_https._tcp"
+    web_svc_port="$https_port"
+  fi
   if [[ -d /etc/avahi/services ]]; then
     cat > /etc/avahi/services/sambaguard.service <<EOF
 <?xml version="1.0" standalone='no'?>
@@ -256,8 +284,8 @@ cmd_apply_system_settings() {
     <txt-record>model=RackMac</txt-record>
   </service>
   <service>
-    <type>_http._tcp</type>
-    <port>${web_port}</port>
+    <type>${web_svc_type}</type>
+    <port>${web_svc_port}</port>
     <txt-record>path=/</txt-record>
   </service>
 </service-group>
@@ -276,10 +304,17 @@ EOF
     systemctl reload nmbd.service >/dev/null 2>&1 || true
   fi
 
-  # 4. Liberar nova porta no UFW caso firewall esteja ativo
+  # 4. Ajustar regras no UFW caso firewall esteja ativo (desativa porta HTTP quando HTTPS esta ativo)
   if command -v ufw >/dev/null 2>&1; then
     if ufw status 2>/dev/null | grep -q "Status: active"; then
-      ufw allow "${web_port}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+      if [[ "$tls_enabled" == "1" ]]; then
+        ufw allow "${https_port}/tcp" comment "SambaGuard HTTPS" >/dev/null 2>&1 || true
+        if [[ "$web_port" -ne "$https_port" && "$web_port" -ne 22 ]]; then
+          ufw delete allow "${web_port}/tcp" >/dev/null 2>&1 || true
+        fi
+      else
+        ufw allow "${web_port}/tcp" comment "SambaGuard Web" >/dev/null 2>&1 || true
+      fi
       ufw allow 5353/udp comment "SambaGuard mDNS" >/dev/null 2>&1 || true
     fi
   fi

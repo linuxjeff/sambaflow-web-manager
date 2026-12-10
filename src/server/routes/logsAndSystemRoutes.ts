@@ -17,6 +17,14 @@ import {
   getCurrentSmbConfPreview,
   getSystemOverview,
 } from '../samba/systemAdapter.ts';
+import {
+  generateSelfSignedCertificate,
+  getRuntimeListenerState,
+  getTlsCertificateInfo,
+  readPublicCertificatePem,
+  removeTlsFiles,
+  saveCustomCertificate,
+} from '../tls/tlsManager.ts';
 import { resolveUserShareAccess } from './filesRoutes.ts';
 
 export const logsAndSystemRouter = Router();
@@ -39,11 +47,21 @@ function detectServerLanIps(): string[] {
 async function buildSystemSettingsResponse(): Promise<SystemSettings> {
   const state = stateStore.get();
   const avahi = await detectAvahiStatus();
+  const tlsInfo = getTlsCertificateInfo(state.systemSettings.tls);
+  const runtime = getRuntimeListenerState();
+  const targetProtocol: 'http' | 'https' = tlsInfo.enabled ? 'https' : 'http';
+  const targetPort = tlsInfo.enabled
+    ? state.systemSettings.httpsPort
+    : state.systemSettings.webPort;
+
   return {
     mdnsName: state.systemSettings.mdnsName,
     webPort: state.systemSettings.webPort,
-    activePort: serverConfig.port,
-    restartRequired: state.systemSettings.webPort !== serverConfig.port,
+    httpsPort: state.systemSettings.httpsPort,
+    tlsEnabled: tlsInfo.enabled,
+    activeProtocol: runtime.protocol,
+    activePort: runtime.port,
+    restartRequired: runtime.protocol !== targetProtocol || runtime.port !== targetPort,
     avahiInstalled: avahi.installed,
     avahiActive: avahi.active,
     mode: serverConfig.mode,
@@ -66,6 +84,8 @@ logsAndSystemRouter.get('/system/connection-info', (req: AuthedRequest, res) => 
   const user = req.user!;
   const state = stateStore.get();
   const mdnsName = state.systemSettings.mdnsName || 'sambaguard';
+  const tlsInfo = getTlsCertificateInfo(state.systemSettings.tls);
+  const runtime = getRuntimeListenerState();
 
   const authorizedShares: ConnectionGuideInfo['shares'] = [];
   for (const share of state.shares) {
@@ -84,7 +104,9 @@ logsAndSystemRouter.get('/system/connection-info', (req: AuthedRequest, res) => 
     mdnsName,
     mdnsHost: `${mdnsName}.local`,
     workgroup: state.globalConfig.workgroup || 'WORKGROUP',
-    webPort: serverConfig.port,
+    webPort: runtime.protocol === 'http' ? runtime.port : state.systemSettings.webPort,
+    httpsPort: runtime.protocol === 'https' ? runtime.port : state.systemSettings.httpsPort,
+    tlsEnabled: tlsInfo.enabled,
     serverLanIps: detectServerLanIps(),
     username: user.username,
     shares: authorizedShares,
@@ -118,24 +140,40 @@ logsAndSystemRouter.put(
       return;
     }
 
-    const portCheck = validateWebPort(req.body?.webPort);
-    if (!portCheck.valid) {
-      res.status(400).json({ error: portCheck.error });
+    const current = stateStore.get().systemSettings;
+    const httpPortCheck = validateWebPort(
+      req.body?.webPort !== undefined ? req.body.webPort : current.webPort
+    );
+    if (!httpPortCheck.valid) {
+      res.status(400).json({ error: `Porta HTTP inválida: ${httpPortCheck.error}` });
+      return;
+    }
+
+    const httpsPortCheck = validateWebPort(
+      req.body?.httpsPort !== undefined ? req.body.httpsPort : current.httpsPort
+    );
+    if (!httpsPortCheck.valid) {
+      res.status(400).json({ error: `Porta HTTPS inválida: ${httpsPortCheck.error}` });
       return;
     }
 
     const now = new Date().toISOString();
     stateStore.update((draft) => {
       draft.systemSettings = {
+        ...draft.systemSettings,
         mdnsName: mdnsCheck.value,
-        webPort: portCheck.value,
+        webPort: httpPortCheck.value,
+        httpsPort: httpsPortCheck.value,
         updatedAt: now,
       };
     });
 
+    const tlsInfo = getTlsCertificateInfo(stateStore.get().systemSettings.tls);
     const applyRes = await applyOsSystemSettings(
       mdnsCheck.value,
-      portCheck.value,
+      httpPortCheck.value,
+      httpsPortCheck.value,
+      tlsInfo.enabled,
       req.user?.username
     );
 
@@ -144,11 +182,205 @@ logsAndSystemRouter.put(
       level: 'audit',
       username: req.user?.username,
       action: 'system.settings_updated',
-      message: `Configurações do sistema atualizadas: mDNS="${mdnsCheck.value}.local", porta Web=${portCheck.value}.`,
+      message: `Configurações do sistema atualizadas: mDNS="${mdnsCheck.value}.local", HTTP=${httpPortCheck.value}, HTTPS=${httpsPortCheck.value}.`,
     });
 
     const settings = await buildSystemSettingsResponse();
     res.json({ settings, warning: applyRes.warning });
+  }
+);
+
+logsAndSystemRouter.get(
+  '/system/tls',
+  requirePermission('service:control'),
+  async (_req, res) => {
+    try {
+      const state = stateStore.get();
+      const tls = getTlsCertificateInfo(state.systemSettings.tls);
+      const settings = await buildSystemSettingsResponse();
+      res.json({ tls, settings });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao consultar status do certificado HTTPS.',
+      });
+    }
+  }
+);
+
+logsAndSystemRouter.post(
+  '/system/tls/upload',
+  requirePermission('service:control'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const certPem = typeof req.body?.certPem === 'string' ? req.body.certPem : '';
+      const keyPem = typeof req.body?.keyPem === 'string' ? req.body.keyPem : '';
+      const caPem = typeof req.body?.caPem === 'string' ? req.body.caPem : '';
+
+      const meta = saveCustomCertificate(certPem, keyPem, caPem || undefined);
+      const now = new Date().toISOString();
+
+      stateStore.update((draft) => {
+        draft.systemSettings.tls = {
+          enabled: true,
+          mode: 'custom',
+          updatedAt: now,
+        };
+        draft.systemSettings.updatedAt = now;
+      });
+
+      const current = stateStore.get().systemSettings;
+      const applyRes = await applyOsSystemSettings(
+        current.mdnsName,
+        current.webPort,
+        current.httpsPort,
+        true,
+        req.user?.username
+      );
+
+      logEngine.record({
+        source: 'systemd',
+        level: 'audit',
+        username: req.user?.username,
+        action: 'tls.custom_certificate_installed',
+        message: `Certificado HTTPS personalizado instalado (CN="${meta.commonName || 'n/d'}"). HTTP desativado; HTTPS configurado na porta ${current.httpsPort}.`,
+      });
+
+      const tls = getTlsCertificateInfo(current.tls);
+      const settings = await buildSystemSettingsResponse();
+      res.json({ tls, settings, warning: applyRes.warning });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao instalar certificado HTTPS.',
+      });
+    }
+  }
+);
+
+logsAndSystemRouter.post(
+  '/system/tls/self-signed',
+  requirePermission('service:control'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const state = stateStore.get();
+      const mdnsName = state.systemSettings.mdnsName || 'sambaguard';
+      const commonName =
+        typeof req.body?.commonName === 'string' && req.body.commonName.trim()
+          ? req.body.commonName.trim()
+          : `${mdnsName}.local`;
+      const days = req.body?.days !== undefined ? Number(req.body.days) : 825;
+
+      let extraSans: string[] = [];
+      if (Array.isArray(req.body?.extraSans)) {
+        extraSans = req.body.extraSans.map((s: unknown) => String(s ?? '').trim()).filter(Boolean);
+      } else if (typeof req.body?.extraSans === 'string') {
+        extraSans = req.body.extraSans
+          .split(/[\s,;]+/)
+          .map((s: string) => s.trim())
+          .filter(Boolean);
+      }
+
+      const meta = await generateSelfSignedCertificate({
+        commonName,
+        mdnsName,
+        extraSans,
+        days,
+      });
+
+      const now = new Date().toISOString();
+      stateStore.update((draft) => {
+        draft.systemSettings.tls = {
+          enabled: true,
+          mode: 'self-signed',
+          updatedAt: now,
+        };
+        draft.systemSettings.updatedAt = now;
+      });
+
+      const current = stateStore.get().systemSettings;
+      const applyRes = await applyOsSystemSettings(
+        current.mdnsName,
+        current.webPort,
+        current.httpsPort,
+        true,
+        req.user?.username
+      );
+
+      logEngine.record({
+        source: 'systemd',
+        level: 'audit',
+        username: req.user?.username,
+        action: 'tls.self_signed_generated',
+        message: `Certificado HTTPS autoassinado gerado (CN="${meta.commonName || commonName}", validade=${days}d). HTTP desativado; HTTPS configurado na porta ${current.httpsPort}.`,
+      });
+
+      const tls = getTlsCertificateInfo(current.tls);
+      const settings = await buildSystemSettingsResponse();
+      res.json({ tls, settings, warning: applyRes.warning });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao gerar certificado autoassinado.',
+      });
+    }
+  }
+);
+
+logsAndSystemRouter.delete(
+  '/system/tls',
+  requirePermission('service:control'),
+  async (req: AuthedRequest, res) => {
+    try {
+      removeTlsFiles();
+      const now = new Date().toISOString();
+
+      stateStore.update((draft) => {
+        draft.systemSettings.tls = {
+          enabled: false,
+          mode: 'none',
+          updatedAt: now,
+        };
+        draft.systemSettings.updatedAt = now;
+      });
+
+      const current = stateStore.get().systemSettings;
+      const applyRes = await applyOsSystemSettings(
+        current.mdnsName,
+        current.webPort,
+        current.httpsPort,
+        false,
+        req.user?.username
+      );
+
+      logEngine.record({
+        source: 'systemd',
+        level: 'audit',
+        username: req.user?.username,
+        action: 'tls.disabled',
+        message: `Certificado HTTPS removido. Painel reconfigurado para HTTP na porta ${current.webPort}.`,
+      });
+
+      const tls = getTlsCertificateInfo(current.tls);
+      const settings = await buildSystemSettingsResponse();
+      res.json({ tls, settings, warning: applyRes.warning });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Falha ao remover certificado HTTPS.',
+      });
+    }
+  }
+);
+
+logsAndSystemRouter.get(
+  '/system/tls/certificate',
+  requirePermission('service:control'),
+  (_req, res) => {
+    const pem = readPublicCertificatePem();
+    if (!pem) {
+      res.status(404).json({ error: 'Nenhum certificado HTTPS instalado no momento.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/x-x509-ca-cert; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sambaguard.crt"');
+    res.send(pem);
   }
 );
 
@@ -157,6 +389,12 @@ logsAndSystemRouter.post(
   requirePermission('service:control'),
   async (req: AuthedRequest, res) => {
     const state = stateStore.get();
+    const tlsInfo = getTlsCertificateInfo(state.systemSettings.tls);
+    const targetProtocol: 'http' | 'https' = tlsInfo.enabled ? 'https' : 'http';
+    const targetPort = tlsInfo.enabled
+      ? state.systemSettings.httpsPort
+      : state.systemSettings.webPort;
+
     const restartRes = await schedulePanelRestart(req.user?.username);
 
     logEngine.record({
@@ -164,12 +402,13 @@ logsAndSystemRouter.post(
       level: 'audit',
       username: req.user?.username,
       action: 'system.panel_restart_requested',
-      message: `Reinício do serviço sambaguard-web solicitado (porta alvo: ${state.systemSettings.webPort}).`,
+      message: `Reinício do serviço sambaguard-web solicitado (${targetProtocol.toUpperCase()} na porta ${targetPort}).`,
     });
 
     res.json({
       ok: restartRes.ok,
-      targetPort: state.systemSettings.webPort,
+      targetProtocol,
+      targetPort,
       mdnsName: state.systemSettings.mdnsName,
       warning: restartRes.warning,
     });

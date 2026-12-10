@@ -140,7 +140,7 @@ export async function provisionOsSambaUser(params: {
   }
 
   const safeGroups = params.groups.filter((g) => UNIX_NAME_RE.test(g));
-  const groupsCsv = safeGroups.length > 0 ? safeGroups.join(',') : 'colaboradores';
+  const groupsCsv = safeGroups.length > 0 ? safeGroups.join(',') : 'sambashare';
   const hasPassword = Boolean(params.password && params.password.length > 0);
 
   try {
@@ -279,11 +279,19 @@ export async function reloadSmbdService(actor?: string): Promise<ProvisionResult
 export async function applyOsSystemSettings(
   mdnsName: string,
   webPort: number,
+  httpsPort: number,
+  tlsEnabled: boolean,
   actor?: string
 ): Promise<ProvisionResult> {
   if (serverConfig.mode !== 'system') return { ok: true };
   try {
-    await runSysHelper(['apply-system-settings', mdnsName, String(webPort)]);
+    await runSysHelper([
+      'apply-system-settings',
+      mdnsName,
+      String(webPort),
+      String(httpsPort),
+      tlsEnabled ? '1' : '0',
+    ]);
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Erro desconhecido';

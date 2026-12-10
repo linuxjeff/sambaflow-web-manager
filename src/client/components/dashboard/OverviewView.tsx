@@ -12,6 +12,7 @@ export type NavSection =
   | 'samba-users'
   | 'logs'
   | 'rbac'
+  | 'tls'
   | 'system-settings'
   | 'help';
 

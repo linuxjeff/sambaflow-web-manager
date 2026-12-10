@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import type https from 'node:https';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { LogEntry } from '../../shared/types.ts';
 import { authenticateToken } from '../auth/session.ts';
@@ -9,7 +10,7 @@ interface ClientMeta {
   username?: string;
 }
 
-export function attachLogWebSocket(server: http.Server): WebSocketServer {
+export function attachLogWebSocket(server: http.Server | https.Server): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Map<WebSocket, ClientMeta>();
 

@@ -1,10 +1,12 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { serverConfig } from './src/server/config.ts';
+import { stateStore } from './src/server/db/store.ts';
 import { authRouter } from './src/server/routes/authRoutes.ts';
 import { directoriesRouter } from './src/server/routes/directoriesRoutes.ts';
 import { filesRouter } from './src/server/routes/filesRoutes.ts';
@@ -13,6 +15,11 @@ import { rbacRouter } from './src/server/routes/rbacRoutes.ts';
 import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
 import { sharesRouter } from './src/server/routes/sharesRoutes.ts';
 import { initializeSmbConfOnBoot } from './src/server/samba/systemAdapter.ts';
+import {
+  getRuntimeListenerState,
+  loadTlsCredentials,
+  setRuntimeListenerState,
+} from './src/server/tls/tlsManager.ts';
 import { attachLogWebSocket } from './src/server/ws/logSocket.ts';
 
 function resolveStaticDistDir(): string {
@@ -30,17 +37,59 @@ function resolveStaticDistDir(): string {
 async function bootstrap(): Promise<void> {
   initializeSmbConfOnBoot();
 
+  const isProd = process.env.NODE_ENV === 'production';
+  const state = stateStore.get();
+  const wantHttps =
+    isProd &&
+    (serverConfig.tlsEnabledEnv !== null
+      ? serverConfig.tlsEnabledEnv
+      : Boolean(state.systemSettings.tls?.enabled));
+
+  let tlsCredentials: ReturnType<typeof loadTlsCredentials> = null;
+  if (wantHttps) {
+    tlsCredentials = loadTlsCredentials();
+    if (!tlsCredentials) {
+      console.warn(
+        '[SambaGuard] HTTPS solicitado, mas certificado/chave válidos não foram encontrados. Iniciando em HTTP como fallback seguro.'
+      );
+    }
+  }
+
+  const useHttps = Boolean(isProd && tlsCredentials);
+  const activeProtocol: 'http' | 'https' = useHttps ? 'https' : 'http';
+  const listenPort = useHttps
+    ? process.env.HTTPS_PORT
+      ? Number(process.env.HTTPS_PORT)
+      : state.systemSettings.httpsPort || serverConfig.httpsPort || 443
+    : isProd
+      ? process.env.PORT
+        ? Number(process.env.PORT)
+        : state.systemSettings.webPort || serverConfig.port || 80
+      : serverConfig.port;
+
+  setRuntimeListenerState(activeProtocol, listenPort);
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  if (useHttps) {
+    app.use((_req, res, next) => {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      next();
+    });
+  }
+
   // Healthcheck for systemd / Debian postinst verification
   app.get('/api/health', (_req, res) => {
+    const runtime = getRuntimeListenerState();
     res.json({
       status: 'ok',
       service: 'sambaguard-web',
       mode: serverConfig.mode,
+      protocol: runtime.protocol,
+      port: runtime.port,
       timestamp: new Date().toISOString(),
     });
   });
@@ -59,10 +108,21 @@ async function bootstrap(): Promise<void> {
     res.status(404).json({ error: 'Endpoint de API não encontrado.' });
   });
 
-  const server = http.createServer(app);
+  // When HTTPS is active in production, bind ONLY HTTPS (HTTP is completely disabled)
+  const server: http.Server | https.Server = useHttps && tlsCredentials
+    ? https.createServer(
+        {
+          key: tlsCredentials.key,
+          cert: tlsCredentials.cert,
+          ca: tlsCredentials.ca,
+          minVersion: 'TLSv1.2',
+        },
+        app
+      )
+    : http.createServer(app);
+
   attachLogWebSocket(server);
 
-  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
@@ -70,7 +130,7 @@ async function bootstrap(): Promise<void> {
       server: {
         middlewareMode: true,
         hmr: hmrDisabled ? false : true,
-        ws: { server },
+        ws: { server: server as http.Server },
       },
       appType: 'spa',
     });
@@ -104,9 +164,9 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  server.listen(serverConfig.port, '0.0.0.0', () => {
+  server.listen(listenPort, '0.0.0.0', () => {
     console.log(
-      `[SambaGuard] Escutando em http://0.0.0.0:${serverConfig.port} (modo: ${serverConfig.mode})`
+      `[SambaGuard] Escutando em ${activeProtocol}://0.0.0.0:${listenPort} (modo: ${serverConfig.mode}${useHttps ? ', HTTP desativado' : ''})`
     );
   });
 }

@@ -4,8 +4,11 @@ import path from 'node:path';
 
 export interface ServerConfig {
   port: number;
+  httpsPort: number;
+  tlsEnabledEnv: boolean | null;
   mode: 'system' | 'sandbox';
   dataDir: string;
+  tlsDir: string;
   smbConfPath: string;
   shareRootPath: string;
   logDirPath: string;
@@ -30,9 +33,9 @@ function canUseSystemSamba(smbConfPath: string): boolean {
 }
 
 export function loadConfig(): ServerConfig {
-  const port = Number(process.env.PORT || 3000);
   const requestedMode = (process.env.SAMBA_MODE || 'auto').toLowerCase();
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+  const tlsDir = path.join(dataDir, 'tls');
 
   const systemConf = process.env.SAMBA_CONF_PATH || '/etc/samba/smb.conf';
   const isSystem =
@@ -40,6 +43,17 @@ export function loadConfig(): ServerConfig {
     (requestedMode === 'auto' && canUseSystemSamba(systemConf));
 
   const mode: 'system' | 'sandbox' = isSystem ? 'system' : 'sandbox';
+
+  // Default HTTP port: 80 in Linux system mode; 3000 in local/preview sandbox unless PORT is set
+  const defaultHttpPort = mode === 'system' ? 80 : 3000;
+  const port = Number(process.env.PORT || defaultHttpPort);
+  const httpsPort = Number(process.env.HTTPS_PORT || 443);
+  const tlsEnabledEnv =
+    process.env.TLS_ENABLED === 'true'
+      ? true
+      : process.env.TLS_ENABLED === 'false'
+        ? false
+        : null;
 
   const smbConfPath =
     mode === 'system'
@@ -58,6 +72,7 @@ export function loadConfig(): ServerConfig {
 
   // Ensure local directories exist
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o750 });
+  fs.mkdirSync(tlsDir, { recursive: true, mode: 0o700 });
   if (mode === 'sandbox') {
     fs.mkdirSync(path.dirname(smbConfPath), { recursive: true, mode: 0o750 });
     fs.mkdirSync(shareRootPath, { recursive: true, mode: 0o755 });
@@ -71,8 +86,11 @@ export function loadConfig(): ServerConfig {
 
   return {
     port,
+    httpsPort,
+    tlsEnabledEnv,
     mode,
     dataDir,
+    tlsDir,
     smbConfPath,
     shareRootPath,
     logDirPath,

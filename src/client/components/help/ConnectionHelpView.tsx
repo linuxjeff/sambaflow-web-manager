@@ -182,9 +182,13 @@ export function ConnectionHelpView({
   const webUrl =
     typeof window !== 'undefined'
       ? window.location.origin
-      : info?.webPort === 80
-        ? `http://${activeHost}`
-        : `http://${activeHost}:${info?.webPort ?? 3000}`;
+      : info?.tlsEnabled
+        ? info.httpsPort === 443
+          ? `https://${activeHost}`
+          : `https://${activeHost}:${info.httpsPort}`
+        : (info?.webPort ?? 80) === 80
+          ? `http://${activeHost}`
+          : `http://${activeHost}:${info?.webPort ?? 80}`;
 
   if (loading && !info) {
     return (
