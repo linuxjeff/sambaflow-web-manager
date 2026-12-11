@@ -12,6 +12,10 @@ import {
   reloadSmbdService,
   syncOsShareDirectory,
 } from './osProvisioner.ts';
+import {
+  getEffectiveSmbShares,
+  isShareCurrentlyActive,
+} from './delegationManager.ts';
 import { serializeSmbConf, writeSmbConf } from './smbConfParser.ts';
 
 const execFileAsync = promisify(execFile);
@@ -127,7 +131,7 @@ export async function getSystemOverview(): Promise<SystemOverview> {
     services: [smbd, nmbd, panelService],
     counts: {
       shares: state.shares.length,
-      activeShares: state.shares.filter((s) => s.enabled).length,
+      activeShares: state.shares.filter((s) => isShareCurrentlyActive(s)).length,
       sambaUsers: state.sambaUsers.length,
       sambaGroups: state.sambaGroups.length,
       panelUsers: state.panelUsers.length,
@@ -142,13 +146,14 @@ export async function validateAndSyncSmbConf(actorUsername: string): Promise<{
   configText: string;
 }> {
   const state = stateStore.get();
-  const configText = writeSmbConf(state.globalConfig, state.shares);
+  const effectiveShares = getEffectiveSmbShares(state);
+  const configText = writeSmbConf(state.globalConfig, effectiveShares);
 
   if (serverConfig.mode === 'system') {
     for (const grp of state.sambaGroups) {
       await provisionOsGroup(grp.name, actorUsername);
     }
-    for (const share of state.shares) {
+    for (const share of effectiveShares) {
       if (share.enabled) {
         await syncOsShareDirectory(share, actorUsername);
       }
@@ -247,13 +252,13 @@ export async function controlSambaService(
 
 export function getCurrentSmbConfPreview(): string {
   const state = stateStore.get();
-  return serializeSmbConf(state.globalConfig, state.shares);
+  return serializeSmbConf(state.globalConfig, getEffectiveSmbShares(state));
 }
 
 // Ensure initial smb.conf exists on disk at startup
 export function initializeSmbConfOnBoot(): void {
   const state = stateStore.get();
   if (!fs.existsSync(serverConfig.smbConfPath)) {
-    writeSmbConf(state.globalConfig, state.shares);
+    writeSmbConf(state.globalConfig, getEffectiveSmbShares(state));
   }
 }

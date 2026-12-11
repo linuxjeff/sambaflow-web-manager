@@ -258,10 +258,15 @@ export async function syncOsShareDirectory(
   }
 }
 
-export async function reloadSmbdService(actor?: string): Promise<ProvisionResult> {
+export async function reloadSmbdService(
+  actor?: string,
+  closeShareNames?: string[]
+): Promise<ProvisionResult> {
   if (serverConfig.mode !== 'system') return { ok: true };
   try {
-    await runSysHelper(['reload-smbd']);
+    const safeShares = (closeShareNames ?? []).filter((s) => /^[a-zA-Z0-9._-]{1,48}$/.test(s));
+    const args = safeShares.length > 0 ? ['reload-smbd', safeShares.join(',')] : ['reload-smbd'];
+    await runSysHelper(args);
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Erro desconhecido';

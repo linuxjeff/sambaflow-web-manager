@@ -68,6 +68,28 @@ export async function apiDownloadText(
   URL.revokeObjectURL(url);
 }
 
+export async function apiFetchBlob(
+  path: string,
+  token: string
+): Promise<{ blob: Blob; contentType: string }> {
+  const res = await fetch(path, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    let message = `Não foi possível abrir o arquivo (HTTP ${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // Non-JSON error body
+    }
+    throw new ApiError(message, res.status);
+  }
+  const blob = await res.blob();
+  const contentType = res.headers.get('content-type') || blob.type || 'application/octet-stream';
+  return { blob, contentType };
+}
+
 export function apiUploadFile<T>(
   url: string,
   token: string,

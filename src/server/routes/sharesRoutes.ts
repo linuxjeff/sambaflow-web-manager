@@ -4,14 +4,17 @@ import { Router } from 'express';
 import type { SambaShare } from '../../shared/types.ts';
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
 import { stateStore } from '../db/store.ts';
+import {
+  cleanupDelegatedFileStaging,
+  sweepExpiredSharesAndDelegations,
+  syncEffectiveSmbConfigAndAcls,
+} from '../samba/delegationManager.ts';
 import { resolveConfinedPath } from '../samba/directoryManager.ts';
 import { logEngine } from '../samba/logWatcher.ts';
-import { reloadSmbdService, syncOsShareDirectory } from '../samba/osProvisioner.ts';
 import {
   sanitizePrincipalList,
   validateOctalMask,
   validateShareName,
-  writeSmbConf,
 } from '../samba/smbConfParser.ts';
 import { getCurrentSmbConfPreview, validateAndSyncSmbConf } from '../samba/systemAdapter.ts';
 
@@ -28,7 +31,23 @@ function sanitizeVfs(input: unknown): string[] {
   );
 }
 
-sharesRouter.get('/', requirePermission('shares:read'), (_req, res) => {
+function parseShareExpiresAt(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    throw new Error('Data de expiração inválida.');
+  }
+  const ts = Date.parse(raw.trim());
+  if (!Number.isFinite(ts)) {
+    throw new Error('Data de expiração inválida.');
+  }
+  if (ts <= Date.now() + 30_000) {
+    throw new Error('A data/hora de expiração do compartilhamento deve estar no futuro.');
+  }
+  return new Date(ts).toISOString();
+}
+
+sharesRouter.get('/', requirePermission('shares:read'), async (_req, res) => {
+  await sweepExpiredSharesAndDelegations().catch(() => {});
   const state = stateStore.get();
   res.json({
     globalConfig: state.globalConfig,
@@ -44,7 +63,7 @@ sharesRouter.get('/options', requirePermission('shares:read'), (_req, res) => {
     if (fs.existsSync(rootPath)) {
       folders = fs
         .readdirSync(rootPath, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
+        .filter((d) => d.isDirectory() && d.name !== '.delegated')
         .map((d) => d.name)
         .sort((a, b) => a.localeCompare(b, 'pt-BR'));
     }
@@ -113,8 +132,7 @@ sharesRouter.put('/global', requirePermission('shares:write'), async (req: Authe
   });
 
   const next = stateStore.get();
-  writeSmbConf(next.globalConfig, next.shares);
-  const reloadRes = await reloadSmbdService(req.user?.username);
+  const syncRes = await syncEffectiveSmbConfigAndAcls(req.user?.username || 'admin');
 
   logEngine.record({
     source: 'audit',
@@ -124,7 +142,7 @@ sharesRouter.put('/global', requirePermission('shares:write'), async (req: Authe
     message: `Seção [global] atualizada (WORKGROUP=${next.globalConfig.workgroup}, minProtocol=${minProtocol}).`,
   });
 
-  res.json({ globalConfig: next.globalConfig, warning: reloadRes.warning });
+  res.json({ globalConfig: next.globalConfig, warning: syncRes.warning });
 });
 
 sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequest, res) => {
@@ -156,6 +174,8 @@ sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequ
       : '0770';
     const forceGroup = String(body.forceGroup || '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
 
+    const expiresAt = parseShareExpiresAt(body.expiresAt);
+
     const share: SambaShare = {
       id: `share-${crypto.randomUUID().slice(0, 8)}`,
       name,
@@ -174,6 +194,7 @@ sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequ
       inheritAcls: body.inheritAcls !== false,
       vfsObjects: sanitizeVfs(body.vfsObjects),
       enabled: body.enabled !== false,
+      expiresAt,
       updatedAt: new Date().toISOString(),
     };
 
@@ -181,11 +202,9 @@ sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequ
       draft.shares.push(share);
     });
 
-    const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
-    const aclRes = await syncOsShareDirectory(share, req.user?.username);
-    const reloadRes = await reloadSmbdService(req.user?.username);
-    const warning = [aclRes.warning, reloadRes.warning].filter(Boolean).join(' ') || undefined;
+    const syncRes = await syncEffectiveSmbConfigAndAcls(req.user?.username || 'admin', {
+      affectedShareIds: [share.id],
+    });
 
     logEngine.record({
       source: 'smbd',
@@ -193,10 +212,10 @@ sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequ
       username: req.user?.username,
       share: share.name,
       action: 'share.created',
-      message: `Compartilhamento [${share.name}] criado apontando para ${share.path}.`,
+      message: `Compartilhamento [${share.name}] criado apontando para ${share.path}${expiresAt ? ` (expira em ${expiresAt})` : ''}.`,
     });
 
-    res.status(201).json({ share, warning });
+    res.status(201).json({ share, warning: syncRes.warning });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Dados inválidos.' });
   }
@@ -238,6 +257,13 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
         ? String(body.directoryMask)
         : existing.directoryMask;
 
+    const nextExpiresAt =
+      body.expiresAt !== undefined
+        ? body.expiresAt === existing.expiresAt
+          ? existing.expiresAt
+          : parseShareExpiresAt(body.expiresAt)
+        : existing.expiresAt ?? null;
+
     const updatedShare: SambaShare = {
       ...existing,
       name,
@@ -272,6 +298,7 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
       vfsObjects:
         body.vfsObjects !== undefined ? sanitizeVfs(body.vfsObjects) : existing.vfsObjects,
       enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+      expiresAt: nextExpiresAt,
       updatedAt: new Date().toISOString(),
     };
 
@@ -280,11 +307,10 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
       if (idx >= 0) draft.shares[idx] = updatedShare;
     });
 
-    const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
-    const aclRes = await syncOsShareDirectory(updatedShare, req.user?.username);
-    const reloadRes = await reloadSmbdService(req.user?.username);
-    const warning = [aclRes.warning, reloadRes.warning].filter(Boolean).join(' ') || undefined;
+    const syncRes = await syncEffectiveSmbConfigAndAcls(req.user?.username || 'admin', {
+      affectedShareIds: [updatedShare.id],
+      closeShareNames: !updatedShare.enabled ? [updatedShare.name] : undefined,
+    });
 
     logEngine.record({
       source: 'smbd',
@@ -295,7 +321,7 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
       message: `Compartilhamento [${updatedShare.name}] atualizado e gravado em smb.conf.`,
     });
 
-    res.json({ share: updatedShare, warning });
+    res.json({ share: updatedShare, warning: syncRes.warning });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao atualizar compartilhamento.' });
   }
@@ -310,13 +336,21 @@ sharesRouter.delete('/:id', requirePermission('shares:delete'), async (req: Auth
     return;
   }
 
+  const relatedGrants = (state.delegatedShares ?? []).filter((g) => g.baseShareId === id);
+  for (const grant of relatedGrants) {
+    if (grant.itemType === 'file') {
+      cleanupDelegatedFileStaging(grant.id);
+    }
+  }
+
   stateStore.update((draft) => {
     draft.shares = draft.shares.filter((s) => s.id !== id);
+    draft.delegatedShares = draft.delegatedShares.filter((g) => g.baseShareId !== id);
   });
 
-  const next = stateStore.get();
-  writeSmbConf(next.globalConfig, next.shares);
-  const reloadRes = await reloadSmbdService(req.user?.username);
+  const syncRes = await syncEffectiveSmbConfigAndAcls(req.user?.username || 'admin', {
+    closeShareNames: [existing.name, ...relatedGrants.map((g) => g.sambaShareName)],
+  });
 
   logEngine.record({
     source: 'smbd',
@@ -327,5 +361,5 @@ sharesRouter.delete('/:id', requirePermission('shares:delete'), async (req: Auth
     message: `Compartilhamento [${existing.name}] removido de smb.conf (diretório físico preservado).`,
   });
 
-  res.json({ ok: true, warning: reloadRes.warning });
+  res.json({ ok: true, warning: syncRes.warning });
 });

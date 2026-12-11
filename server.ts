@@ -14,6 +14,7 @@ import { logsAndSystemRouter } from './src/server/routes/logsAndSystemRoutes.ts'
 import { rbacRouter } from './src/server/routes/rbacRoutes.ts';
 import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
 import { sharesRouter } from './src/server/routes/sharesRoutes.ts';
+import { startShareExpirationScheduler } from './src/server/samba/delegationManager.ts';
 import { initializeSmbConfOnBoot } from './src/server/samba/systemAdapter.ts';
 import {
   getRuntimeListenerState,
@@ -36,6 +37,7 @@ function resolveStaticDistDir(): string {
 
 async function bootstrap(): Promise<void> {
   initializeSmbConfOnBoot();
+  startShareExpirationScheduler();
 
   const isProd = process.env.NODE_ENV === 'production';
   const state = stateStore.get();

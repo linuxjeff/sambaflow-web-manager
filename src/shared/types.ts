@@ -184,6 +184,7 @@ export interface SambaShare {
   inheritAcls: boolean;
   vfsObjects: string[];
   enabled: boolean;
+  expiresAt?: string | null;
   updatedAt: string;
 }
 
@@ -226,13 +227,45 @@ export interface DirectoryEntry {
 
 export type WebShareAccessLevel = 'none' | 'read' | 'write';
 
+export type DelegatedItemType = 'share' | 'folder' | 'file';
+
+export interface DelegatedShareGrant {
+  id: string;
+  baseShareId: string;
+  baseShareName: string;
+  itemType: DelegatedItemType;
+  subPath: string; // '' for entire share, or relative path inside base share
+  itemName: string;
+  sambaShareName: string; // base share name (when itemType==='share') or generated SMB share name
+  ownerUsername: string;
+  targetUsername: string;
+  access: 'read' | 'write';
+  createdAt: string;
+  expiresAt: string | null; // ISO timestamp; null = sem expiração
+  active: boolean;
+  note?: string;
+}
+
+export interface CollaboratorOption {
+  username: string;
+  fullName: string;
+}
+
 export interface WebShareSummary {
   id: string;
   name: string;
   comment: string;
   readOnly: boolean;
   access: 'read' | 'write';
+  canDelegate?: boolean;
+  isDelegated?: boolean;
+  delegationId?: string;
+  delegatedItemType?: DelegatedItemType;
+  delegatedBy?: string;
+  expiresAt?: string | null;
 }
+
+export type PreviewKind = 'image' | 'pdf' | null;
 
 export interface WebFileEntry {
   name: string;
@@ -240,6 +273,7 @@ export interface WebFileEntry {
   isDirectory: boolean;
   sizeBytes: number;
   modifiedAt: string;
+  previewKind?: PreviewKind;
 }
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'audit';

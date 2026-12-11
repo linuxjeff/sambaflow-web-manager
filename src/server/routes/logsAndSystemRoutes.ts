@@ -12,6 +12,7 @@ import {
   validateMdnsName,
   validateWebPort,
 } from '../samba/osProvisioner.ts';
+import { isGrantCurrentlyActive } from '../samba/delegationManager.ts';
 import {
   controlSambaService,
   getCurrentSmbConfPreview,
@@ -88,9 +89,13 @@ logsAndSystemRouter.get('/system/connection-info', (req: AuthedRequest, res) => 
   const runtime = getRuntimeListenerState();
 
   const authorizedShares: ConnectionGuideInfo['shares'] = [];
+  const seenNames = new Set<string>();
+  const nowMs = Date.now();
+
   for (const share of state.shares) {
     const access = resolveUserShareAccess(user, share, state.sambaUsers, state.sambaGroups);
     if (access !== 'none') {
+      seenNames.add(share.name);
       authorizedShares.push({
         id: share.id,
         name: share.name,
@@ -98,6 +103,20 @@ logsAndSystemRouter.get('/system/connection-info', (req: AuthedRequest, res) => 
         access,
       });
     }
+  }
+
+  for (const grant of state.delegatedShares ?? []) {
+    if (grant.targetUsername !== user.username) continue;
+    const base = state.shares.find((s) => s.id === grant.baseShareId);
+    if (!isGrantCurrentlyActive(grant, base, nowMs)) continue;
+    if (seenNames.has(grant.sambaShareName)) continue;
+    seenNames.add(grant.sambaShareName);
+    authorizedShares.push({
+      id: `delegation:${grant.id}`,
+      name: grant.sambaShareName,
+      comment: `Compartilhado por ${grant.ownerUsername}`,
+      access: grant.access,
+    });
   }
 
   const info: ConnectionGuideInfo = {

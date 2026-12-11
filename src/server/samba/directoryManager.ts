@@ -81,6 +81,7 @@ export function listDirectory(requestedPath?: string): {
   const entries: DirectoryEntry[] = [];
 
   for (const dirent of dirents) {
+    if (dirent.name === '.delegated') continue;
     const fullPath = path.join(targetDir, dirent.name);
     let stat: fs.Stats;
     try {

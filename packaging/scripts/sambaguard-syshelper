@@ -155,6 +155,9 @@ cmd_sync_share_dir() {
   chmod 2775 "$share_path" || true
 
   if command -v setfacl >/dev/null 2>&1; then
+    # Limpar ACLs estendidas anteriores para revogar acessos expirados ou removidos
+    setfacl -b "$share_path" >/dev/null 2>&1 || true
+
     # Manter acesso completo do servico sambaguard para o portal Arquivos Web
     if id -u sambaguard >/dev/null 2>&1; then
       setfacl -m u:sambaguard:rwx "$share_path" || true
@@ -200,8 +203,19 @@ cmd_sync_share_dir() {
 }
 
 cmd_reload_smbd() {
+  local close_shares_csv="${1:-}"
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl reload smbd.service >/dev/null 2>&1 || systemctl restart smbd.service >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$close_shares_csv" ]] && command -v smbcontrol >/dev/null 2>&1; then
+    smbcontrol smbd reload-config >/dev/null 2>&1 || true
+    IFS=',' read -r -a shares_to_close <<< "$close_shares_csv"
+    for share_name in "${shares_to_close[@]}"; do
+      [[ -z "$share_name" ]] && continue
+      if [[ "$share_name" =~ ^[a-zA-Z0-9._-]{1,48}$ ]]; then
+        smbcontrol smbd close-share "$share_name" >/dev/null 2>&1 || true
+      fi
+    done
   fi
 }
 

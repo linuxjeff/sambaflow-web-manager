@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AccessGroup,
   AdminProfile,
+  DelegatedShareGrant,
   PanelUser,
   PermissionKey,
   SambaGlobalConfig,
@@ -44,6 +45,7 @@ export interface PersistedState {
   panelUsers: StoredPanelUser[];
   globalConfig: SambaGlobalConfig;
   shares: SambaShare[];
+  delegatedShares: DelegatedShareGrant[];
   sambaUsers: SambaUserAccount[];
   sambaGroups: SambaGroup[];
   directoryMeta: Record<string, DirectoryMetaRecord>;
@@ -146,6 +148,7 @@ function createInitialState(_shareRoot: string): PersistedState {
       usershareAllowGuests: false,
     },
     shares: [],
+    delegatedShares: [],
     sambaUsers: [],
     sambaGroups: [],
     directoryMeta: {},
@@ -256,6 +259,10 @@ class StateStore {
         };
         migrated = true;
       }
+    }
+    if (!Array.isArray(parsed.delegatedShares)) {
+      parsed.delegatedShares = [];
+      migrated = true;
     }
     return migrated;
   }

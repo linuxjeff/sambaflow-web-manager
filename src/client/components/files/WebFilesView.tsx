@@ -4,20 +4,33 @@ import {
   ArrowLeft,
   CheckCircle2,
   ChevronRight,
+  Clock,
   Download,
+  Eye,
   File as FileIcon,
+  FileText,
   Folder,
   FolderPlus,
   HardDrive,
+  Image as ImageIcon,
   RefreshCw,
   Search,
+  Share2,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
-import type { WebFileEntry, WebShareSummary } from '../../../shared/types';
+import type {
+  DelegatedItemType,
+  DelegatedShareGrant,
+  WebFileEntry,
+  WebShareSummary,
+} from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiDownloadText, apiRequest, apiUploadFile } from '../../services/api';
+import { FilePreviewModal } from './FilePreviewModal';
+import { ShareDelegationModal } from './ShareDelegationModal';
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
@@ -25,6 +38,27 @@ function formatBytes(bytes: number): string {
   const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / Math.pow(1024, idx);
   return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+function formatExpirationLabel(expiresAt?: string | null): string {
+  if (!expiresAt) return 'Sem expiração';
+  const ts = Date.parse(expiresAt);
+  if (!Number.isFinite(ts)) return 'Sem expiração';
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return 'Expirado';
+  const formatted = new Date(ts).toLocaleString('pt-BR', {
+    dateStyle: 'short',
+    timeStyle: 'short',
+  });
+  return `Até ${formatted}`;
+}
+
+interface ShareTargetState {
+  shareId: string;
+  shareName: string;
+  itemType: DelegatedItemType;
+  subPath: string;
+  itemName: string;
 }
 
 export function WebFilesView({ initialShareId }: { initialShareId?: string | null }) {
@@ -38,6 +72,15 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
   const [loadingShares, setLoadingShares] = useState(true);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [draggingOver, setDraggingOver] = useState(false);
+
+  // Preview modal state
+  const [previewEntry, setPreviewEntry] = useState<WebFileEntry | null>(null);
+
+  // Collaborator delegated sharing state
+  const [myDelegations, setMyDelegations] = useState<DelegatedShareGrant[]>([]);
+  const [showDelegationsPanel, setShowDelegationsPanel] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTargetState | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   // Upload progress state
   const [uploadState, setUploadState] = useState<{
@@ -55,6 +98,19 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadDelegations = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiRequest<{
+        createdByMe: DelegatedShareGrant[];
+        sharedWithMe: DelegatedShareGrant[];
+      }>('/api/files/delegations', { token });
+      setMyDelegations(res.createdByMe);
+    } catch {
+      // Non-fatal
+    }
+  }, [token]);
 
   const loadShares = useCallback(async () => {
     if (!token) return;
@@ -113,17 +169,21 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
 
   useEffect(() => {
     void loadShares();
-  }, [loadShares]);
+    void loadDelegations();
+  }, [loadShares, loadDelegations]);
 
   useEffect(() => {
     if (selectedShareId) {
       setSubPath('');
       setSearch('');
+      setPreviewEntry(null);
       void loadFiles(selectedShareId, '');
     }
   }, [selectedShareId, loadFiles]);
 
   const canWriteCurrent = activeShare?.access === 'write';
+  const canDelegateCurrent = Boolean(activeShare?.canDelegate && !activeShare?.isDelegated);
+  const canDelegateAny = shares.some((s) => s.canDelegate) || myDelegations.length > 0;
 
   const breadcrumbParts = useMemo(
     () => (subPath ? subPath.split('/').filter(Boolean) : []),
@@ -135,6 +195,11 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
     if (!q) return entries;
     return entries.filter((entry) => entry.name.toLowerCase().includes(q));
   }, [entries, search]);
+
+  const previewableEntries = useMemo(
+    () => filteredEntries.filter((e) => !e.isDirectory && Boolean(e.previewKind)),
+    [filteredEntries]
+  );
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     if (!token || !selectedShareId || !canWriteCurrent) return;
@@ -262,11 +327,57 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
     }
   };
 
+  const handleRevokeDelegation = async (grant: DelegatedShareGrant) => {
+    if (!token) return;
+    setRevokingId(grant.id);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/files/delegations/${grant.id}`, {
+        method: 'DELETE',
+        token,
+      });
+      setNotice({
+        kind: 'ok',
+        text: `Compartilhamento de "${grant.itemName}" para ${grant.targetUsername} revogado no Samba e na Web.`,
+      });
+      await Promise.all([loadDelegations(), loadShares()]);
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Não foi possível revogar o compartilhamento.',
+      });
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDraggingOver(false);
     if (!canWriteCurrent || !e.dataTransfer.files?.length) return;
     void handleUploadFiles(e.dataTransfer.files);
+  };
+
+  const openShareCurrentFolder = () => {
+    if (!activeShare || !canDelegateCurrent) return;
+    setShareTarget({
+      shareId: activeShare.id,
+      shareName: activeShare.name,
+      itemType: subPath ? 'folder' : 'share',
+      subPath,
+      itemName: subPath ? breadcrumbParts[breadcrumbParts.length - 1] || activeShare.name : activeShare.name,
+    });
+  };
+
+  const openShareEntry = (entry: WebFileEntry) => {
+    if (!activeShare || !canDelegateCurrent) return;
+    setShareTarget({
+      shareId: activeShare.id,
+      shareName: activeShare.name,
+      itemType: entry.isDirectory ? 'folder' : 'file',
+      subPath: entry.relativePath,
+      itemName: entry.name,
+    });
   };
 
   if (loadingShares) {
@@ -286,7 +397,7 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
         </h2>
         <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
           Sua conta ainda não tem acesso liberado a nenhum compartilhamento ativo. Solicite ao
-          administrador para incluir seu usuário em uma pasta compartilhada.
+          administrador ou a um colega para liberar acesso a uma pasta ou arquivo.
         </p>
       </div>
     );
@@ -317,7 +428,7 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left column: Authorized Shares */}
+        {/* Left column: Authorized Shares (direct + delegated) */}
         <aside className="lg:col-span-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
             <h2 className="text-xs font-semibold text-slate-900 dark:text-white">
@@ -353,6 +464,22 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
                     {s.comment && (
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
                         {s.comment}
+                      </div>
+                    )}
+                    {(s.isDelegated || s.expiresAt) && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px]">
+                        {s.isDelegated && s.delegatedBy && (
+                          <span className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-400">
+                            <Share2 className="h-3 w-3" />
+                            Por {s.delegatedBy}
+                          </span>
+                        )}
+                        {s.expiresAt && (
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                            <Clock className="h-3 w-3" />
+                            {formatExpirationLabel(s.expiresAt)}
+                          </span>
+                        )}
                       </div>
                     )}
                   </button>
@@ -405,9 +532,38 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {canDelegateAny && (
+                <button
+                  type="button"
+                  onClick={() => setShowDelegationsPanel((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    showDelegationsPanel
+                      ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  Compartilhados ({myDelegations.length})
+                </button>
+              )}
+
+              {canDelegateCurrent && (
+                <button
+                  type="button"
+                  onClick={openShareCurrentFolder}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-3 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 whitespace-nowrap"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  Compartilhar pasta
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => void loadFiles(selectedShareId, subPath)}
+                onClick={() => {
+                  void loadFiles(selectedShareId, subPath);
+                  void loadDelegations();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -453,6 +609,102 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
             </div>
           </div>
 
+          {/* Delegated/Timed Share Banner */}
+          {activeShare && (activeShare.isDelegated || activeShare.expiresAt) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5 border-b border-slate-100 dark:border-slate-800/80 bg-amber-50/60 dark:bg-amber-950/20 text-xs">
+              <div className="flex flex-wrap items-center gap-3 text-slate-700 dark:text-slate-300">
+                {activeShare.isDelegated && activeShare.delegatedBy && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Share2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    Compartilhado com você por <strong>{activeShare.delegatedBy}</strong>
+                  </span>
+                )}
+                {activeShare.expiresAt && (
+                  <span className="inline-flex items-center gap-1.5 text-amber-800 dark:text-amber-300 font-medium">
+                    <Clock className="h-3.5 w-3.5" />
+                    Acesso temporário ({formatExpirationLabel(activeShare.expiresAt)})
+                  </span>
+                )}
+              </div>
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                Samba: [{activeShare.name}]
+              </span>
+            </div>
+          )}
+
+          {/* Collapsible Active Delegations Panel */}
+          {showDelegationsPanel && (
+            <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-5 py-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                    Compartilhamentos ativos com colaboradores
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Cada liberação funciona na Web e no Samba (SMB) e expira automaticamente no
+                    prazo escolhido.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDelegationsPanel(false)}
+                  className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  Ocultar
+                </button>
+              </div>
+
+              {myDelegations.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-4 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Você ainda não compartilhou pastas ou arquivos com outros colaboradores. Use o
+                  botão <strong>Compartilhar pasta</strong> ou o ícone{' '}
+                  <strong>Compartilhar</strong> em qualquer item.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                  {myDelegations.map((grant) => (
+                    <div
+                      key={grant.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-slate-900 dark:text-white">
+                            {grant.itemName}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            SMB: [{grant.sambaShareName}]
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>
+                            Para: <strong className="text-slate-700 dark:text-slate-200">{grant.targetUsername}</strong>
+                          </span>
+                          <span>
+                            {grant.access === 'write' ? 'Leitura e escrita' : 'Somente leitura'}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                            <Clock className="h-3 w-3" />
+                            {formatExpirationLabel(grant.expiresAt)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={revokingId === grant.id}
+                        onClick={() => void handleRevokeDelegation(grant)}
+                        className="rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {revokingId === grant.id ? 'Revogando...' : 'Revogar'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Search & access note */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-slate-100 dark:border-slate-800/80">
             <div className="relative flex-1 min-w-[200px] max-w-sm">
@@ -468,8 +720,8 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
 
             <div className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
               {canWriteCurrent
-                ? 'Arraste arquivos para esta área ou clique em "Enviar arquivos" (máx. 100 MB)'
-                : 'Acesso somente leitura — download liberado'}
+                ? 'Arraste arquivos para enviar (máx. 100 MB) · Clique em PDFs e imagens para visualizar'
+                : 'Acesso somente leitura — visualização de PDF/imagens e download liberados'}
             </div>
           </div>
 
@@ -566,10 +818,20 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
                         ) : (
                           <button
                             type="button"
-                            onClick={() => void handleDownload(entry)}
+                            onClick={() =>
+                              entry.previewKind
+                                ? setPreviewEntry(entry)
+                                : void handleDownload(entry)
+                            }
                             className="inline-flex items-center gap-2.5 text-sm text-slate-800 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-400 text-left"
                           >
-                            <FileIcon className="h-4 w-4 text-slate-400 shrink-0" />
+                            {entry.previewKind === 'pdf' ? (
+                              <FileText className="h-4 w-4 text-rose-500 dark:text-rose-400 shrink-0" />
+                            ) : entry.previewKind === 'image' ? (
+                              <ImageIcon className="h-4 w-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                            ) : (
+                              <FileIcon className="h-4 w-4 text-slate-400 shrink-0" />
+                            )}
                             <span>{entry.name}</span>
                           </button>
                         )}
@@ -584,7 +846,7 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
                         })}
                       </td>
                       <td className="px-5 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
                           {entry.isDirectory ? (
                             <button
                               type="button"
@@ -594,13 +856,37 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
                               Abrir
                             </button>
                           ) : (
+                            <>
+                              {entry.previewKind && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewEntry(entry)}
+                                  className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  Visualizar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleDownload(entry)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <Download className="h-3 w-3" />
+                                Baixar
+                              </button>
+                            </>
+                          )}
+
+                          {canDelegateCurrent && (
                             <button
                               type="button"
-                              onClick={() => void handleDownload(entry)}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              onClick={() => openShareEntry(entry)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              title={`Compartilhar "${entry.name}" com outro colaborador`}
                             >
-                              <Download className="h-3 w-3" />
-                              Baixar
+                              <Share2 className="h-3 w-3" />
+                              Compartilhar
                             </button>
                           )}
 
@@ -644,6 +930,44 @@ export function WebFilesView({ initialShareId }: { initialShareId?: string | nul
           </div>
         </section>
       </div>
+
+      {/* Inline PDF / Image Preview Modal */}
+      {previewEntry && token && selectedShareId && (
+        <FilePreviewModal
+          shareId={selectedShareId}
+          entry={previewEntry}
+          previewableEntries={previewableEntries}
+          token={token}
+          onClose={() => setPreviewEntry(null)}
+          onSelectEntry={(next) => setPreviewEntry(next)}
+          onDownload={(item) => void handleDownload(item)}
+        />
+      )}
+
+      {/* Collaborator Timed Sharing Modal */}
+      {shareTarget && token && (
+        <ShareDelegationModal
+          open={Boolean(shareTarget)}
+          shareId={shareTarget.shareId}
+          shareName={shareTarget.shareName}
+          itemType={shareTarget.itemType}
+          subPath={shareTarget.subPath}
+          itemName={shareTarget.itemName}
+          token={token}
+          onClose={() => setShareTarget(null)}
+          onCreated={(grant, warning) => {
+            setNotice({
+              kind: 'ok',
+              text:
+                `Compartilhamento criado para ${grant.targetUsername} (SMB [${grant.sambaShareName}] e Web` +
+                `${grant.expiresAt ? `, ${formatExpirationLabel(grant.expiresAt)}` : ''}).` +
+                (warning ? ` Aviso: ${warning}` : ''),
+            });
+            setShowDelegationsPanel(true);
+            void loadDelegations();
+          }}
+        />
+      )}
 
       {/* Create Subfolder Modal */}
       {mkdirOpen && (

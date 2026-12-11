@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Download,
   FolderOpen,
   Pencil,
@@ -27,6 +28,15 @@ interface ShareOptionsResponse {
   groups: { name: string; description: string }[];
 }
 
+type ShareExpiryMode = 'never' | '60' | '240' | '1440' | '10080' | '43200' | 'custom';
+
+function toLocalDateTimeInput(iso?: string | null): string {
+  const dt = iso ? new Date(iso) : new Date(Date.now() + 24 * 60 * 60 * 1000);
+  if (Number.isNaN(dt.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
 interface ShareFormState {
   id?: string;
   name: string;
@@ -43,6 +53,8 @@ interface ShareFormState {
   inheritAcls: boolean;
   vfsObjects: string[];
   enabled: boolean;
+  expiryMode: ShareExpiryMode;
+  customExpiresAt: string;
 }
 
 const EMPTY_FORM: ShareFormState = {
@@ -60,6 +72,8 @@ const EMPTY_FORM: ShareFormState = {
   inheritAcls: true,
   vfsObjects: ['full_audit', 'acl_xattr'],
   enabled: true,
+  expiryMode: 'never',
+  customExpiresAt: '',
 };
 
 function slugifyShareName(name: string): string {
@@ -196,6 +210,8 @@ export function SharesView({
       inheritAcls: share.inheritAcls,
       vfsObjects: share.vfsObjects,
       enabled: share.enabled,
+      expiryMode: share.expiresAt ? 'custom' : 'never',
+      customExpiresAt: share.expiresAt ? toLocalDateTimeInput(share.expiresAt) : '',
     });
     setShowAdvanced(false);
     setModalOpen(true);
@@ -247,6 +263,19 @@ export function SharesView({
       ? form.path.trim()
       : slugifyShareName(form.name) || form.name.trim();
 
+    let expiresAt: string | null = null;
+    if (form.expiryMode === 'custom') {
+      const parsed = new Date(form.customExpiresAt);
+      if (Number.isNaN(parsed.getTime())) {
+        setNotice({ kind: 'err', text: 'Informe uma data e hora válida para a expiração.' });
+        setSaving(false);
+        return;
+      }
+      expiresAt = parsed.toISOString();
+    } else if (form.expiryMode !== 'never') {
+      expiresAt = new Date(Date.now() + Number(form.expiryMode) * 60_000).toISOString();
+    }
+
     try {
       const payload = {
         name: form.name.trim(),
@@ -265,6 +294,7 @@ export function SharesView({
         inheritAcls: form.inheritAcls,
         vfsObjects: form.vfsObjects,
         enabled: form.enabled,
+        expiresAt,
       };
 
       if (form.id) {
@@ -546,15 +576,30 @@ export function SharesView({
                         </div>
                       </td>
                       <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
-                        <span
-                          className={
-                            share.enabled
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-slate-500 dark:text-slate-400'
-                          }
-                        >
-                          {share.enabled ? 'Ativo' : 'Desabilitado'}
-                        </span>
+                        <div className="space-y-0.5">
+                          <span
+                            className={
+                              share.enabled
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }
+                          >
+                            {share.enabled ? 'Ativo' : 'Desabilitado'}
+                          </span>
+                          {share.expiresAt && (
+                            <div className="flex items-center gap-1 text-[11px] font-normal text-amber-700 dark:text-amber-400">
+                              <Clock className="h-3 w-3 shrink-0" />
+                              <span>
+                                {Date.parse(share.expiresAt) <= Date.now()
+                                  ? 'Expirado'
+                                  : `Até ${new Date(share.expiresAt).toLocaleString('pt-BR', {
+                                      dateStyle: 'short',
+                                      timeStyle: 'short',
+                                    })}`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
@@ -1001,6 +1046,53 @@ export function SharesView({
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* Step 3: Optional Timed Expiration (Samba & Web) */}
+              <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-4">
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <Clock className="h-3.5 w-3.5 text-slate-400" />
+                  Validade do compartilhamento (Samba e Web)
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <select
+                    value={form.expiryMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as ShareExpiryMode;
+                      setForm({
+                        ...form,
+                        expiryMode: nextMode,
+                        customExpiresAt:
+                          nextMode === 'custom' && !form.customExpiresAt
+                            ? toLocalDateTimeInput()
+                            : form.customExpiresAt,
+                      });
+                    }}
+                    className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="never">Permanente (sem expiração)</option>
+                    <option value="60">Expira em 1 hora</option>
+                    <option value="240">Expira em 4 horas</option>
+                    <option value="1440">Expira em 24 horas</option>
+                    <option value="10080">Expira em 7 dias</option>
+                    <option value="43200">Expira em 30 dias</option>
+                    <option value="custom">Data e hora específica</option>
+                  </select>
+
+                  {form.expiryMode === 'custom' && (
+                    <input
+                      type="datetime-local"
+                      required
+                      value={form.customExpiresAt}
+                      onChange={(e) => setForm({ ...form, customExpiresAt: e.target.value })}
+                      className="block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+                    />
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Quando o prazo expirar, o compartilhamento é desativado automaticamente no Samba
+                  (smb.conf) e na versão Web.
+                </p>
               </div>
 
               {/* Collapsible Advanced Samba Options */}
