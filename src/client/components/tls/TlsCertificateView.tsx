@@ -6,8 +6,10 @@ import {
   ExternalLink,
   FileKey2,
   Lock,
+  Network,
   RefreshCw,
   RotateCcw,
+  Save,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -26,6 +28,22 @@ const VALIDITY_OPTIONS = [
   { days: 1825, label: '5 anos (1825 dias)' },
   { days: 3650, label: '10 anos (3650 dias)' },
 ];
+
+const HTTPS_PORT_PRESETS = [
+  { port: 443, label: '443 (padrão)' },
+  { port: 8443, label: '8443' },
+  { port: 9443, label: '9443' },
+];
+
+const HTTP_PORT_PRESETS = [
+  { port: 80, label: '80 (padrão)' },
+  { port: 8080, label: '8080' },
+  { port: 3000, label: '3000' },
+];
+
+function isValidPortValue(num: number): boolean {
+  return Number.isInteger(num) && (num === 80 || num === 443 || (num >= 1024 && num <= 65535));
+}
 
 function formatCertDate(raw: string | null): string {
   if (!raw) return '—';
@@ -62,6 +80,11 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
   const [days, setDays] = useState(825);
   const [generating, setGenerating] = useState(false);
 
+  // Port configuration form (defaults: HTTP 80, HTTPS 443)
+  const [httpsPortInput, setHttpsPortInput] = useState('443');
+  const [httpPortInput, setHttpPortInput] = useState('80');
+  const [savingPorts, setSavingPorts] = useState(false);
+
   // Remove / restart actions
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -79,6 +102,8 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
       );
       setTls(res.tls);
       setSettings(res.settings);
+      setHttpsPortInput(String(res.settings.httpsPort ?? 443));
+      setHttpPortInput(String(res.settings.webPort ?? 80));
       setCommonName((prev) => prev || `${res.settings.mdnsName || 'sambaguard'}.local`);
     } catch (err) {
       setNotice({
@@ -235,6 +260,69 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
     }
   };
 
+  const handleSavePorts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || savingPorts || !settings) return;
+    setNotice(null);
+    setRestartScheduledUrl(null);
+
+    const numericHttpsPort = Number(httpsPortInput);
+    if (!isValidPortValue(numericHttpsPort)) {
+      setNotice({
+        kind: 'err',
+        text: 'A porta HTTPS deve ser 443, 80 ou um número entre 1024 e 65535.',
+      });
+      return;
+    }
+
+    const numericHttpPort = Number(httpPortInput);
+    if (!isValidPortValue(numericHttpPort)) {
+      setNotice({
+        kind: 'err',
+        text: 'A porta HTTP deve ser 80, 443 ou um número entre 1024 e 65535.',
+      });
+      return;
+    }
+
+    setSavingPorts(true);
+    try {
+      const res = await apiRequest<{ settings: SystemSettings; warning?: string }>(
+        '/api/system/settings',
+        {
+          method: 'PUT',
+          token,
+          body: {
+            mdnsName: settings.mdnsName || 'sambaguard',
+            webPort: numericHttpPort,
+            httpsPort: numericHttpsPort,
+          },
+        }
+      );
+      setSettings(res.settings);
+      setHttpsPortInput(String(res.settings.httpsPort));
+      setHttpPortInput(String(res.settings.webPort));
+      const activeProto = res.settings.tlsEnabled ? 'HTTPS' : 'HTTP';
+      const activePortNum = res.settings.tlsEnabled
+        ? res.settings.httpsPort
+        : res.settings.webPort;
+      setNotice({
+        kind: res.warning ? 'warn' : 'ok',
+        text: res.warning
+          ? res.warning
+          : res.settings.restartRequired
+            ? `Portas salvas (HTTPS ${res.settings.httpsPort} / HTTP ${res.settings.webPort}). Reinicie o serviço para passar a responder em ${activeProto} na porta ${activePortNum}.`
+            : `Portas atualizadas com sucesso: HTTPS ${res.settings.httpsPort} e HTTP ${res.settings.webPort}.`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao salvar portas do servidor.',
+      });
+    } finally {
+      setSavingPorts(false);
+    }
+  };
+
   const handleRestartService = async () => {
     if (!token || restarting || !settings) return;
     setRestarting(true);
@@ -309,7 +397,7 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Settings className="h-3.5 w-3.5" />
-              Alterar portas
+              Configurações mDNS
             </button>
           )}
           <button
@@ -534,6 +622,154 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
           </div>
         )}
       </section>
+
+      {/* Port Configuration Section (Defaults: HTTP 80, HTTPS 443) */}
+      <form
+        onSubmit={handleSavePorts}
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="h-9 w-9 rounded-lg bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-400 flex items-center justify-center shrink-0">
+              <Network className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Portas do Servidor (HTTPS e HTTP)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Escolha a porta de acesso do painel. O padrão é <strong>HTTPS na porta 443</strong>{' '}
+                e <strong>HTTP na porta 80</strong> (desativada automaticamente quando o HTTPS está
+                ativo).
+              </p>
+            </div>
+          </div>
+
+          {(Number(httpsPortInput) !== 443 || Number(httpPortInput) !== 80) && (
+            <button
+              type="button"
+              onClick={() => {
+                setHttpsPortInput('443');
+                setHttpPortInput('80');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              Restaurar padrão (443 / 80)
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
+          {/* HTTPS Port */}
+          <div>
+            <label
+              htmlFor="tls-https-port"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Porta HTTPS {tls?.enabled ? '(ativa — modo exclusivo)' : '(padrão: 443)'}
+            </label>
+            <input
+              id="tls-https-port"
+              type="number"
+              required
+              min={80}
+              max={65535}
+              value={httpsPortInput}
+              onChange={(e) => setHttpsPortInput(e.target.value)}
+              className="mt-1.5 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+            />
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {HTTPS_PORT_PRESETS.map((preset) => (
+                <button
+                  key={preset.port}
+                  type="button"
+                  onClick={() => setHttpsPortInput(String(preset.port))}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    Number(httpsPortInput) === preset.port
+                      ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              Endereço HTTPS:{' '}
+              <strong className="text-slate-700 dark:text-slate-200">
+                {formatTargetUrl(
+                  'https',
+                  hostPreview,
+                  isValidPortValue(Number(httpsPortInput)) ? Number(httpsPortInput) : 443
+                )}
+              </strong>
+            </p>
+          </div>
+
+          {/* HTTP Port */}
+          <div className={tls?.enabled ? 'opacity-75' : ''}>
+            <label
+              htmlFor="tls-http-port"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Porta HTTP{' '}
+              {tls?.enabled ? '(desativada com HTTPS ativo · padrão: 80)' : '(padrão: 80)'}
+            </label>
+            <input
+              id="tls-http-port"
+              type="number"
+              required
+              min={80}
+              max={65535}
+              value={httpPortInput}
+              onChange={(e) => setHttpPortInput(e.target.value)}
+              className="mt-1.5 block w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+            />
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {HTTP_PORT_PRESETS.map((preset) => (
+                <button
+                  key={preset.port}
+                  type="button"
+                  onClick={() => setHttpPortInput(String(preset.port))}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    Number(httpPortInput) === preset.port
+                      ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              Endereço HTTP:{' '}
+              <strong className="text-slate-700 dark:text-slate-200">
+                {formatTargetUrl(
+                  'http',
+                  hostPreview,
+                  isValidPortValue(Number(httpPortInput)) ? Number(httpPortInput) : 80
+                )}
+              </strong>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xl">
+            Portas válidas: <strong>80</strong>, <strong>443</strong> ou entre{' '}
+            <span className="font-mono">1024</span> e <span className="font-mono">65535</span>. O
+            serviço atualiza o firewall UFW e o anúncio mDNS automaticamente ao salvar.
+          </p>
+          <button
+            type="submit"
+            disabled={savingPorts}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-60 px-4 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savingPorts ? 'Salvando portas...' : 'Salvar portas'}
+          </button>
+        </div>
+      </form>
 
       {/* Install Custom PEM or Generate Self-Signed */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
