@@ -8,10 +8,11 @@ import { logEngine } from '../samba/logWatcher.ts';
 interface ClientMeta {
   authenticated: boolean;
   username?: string;
+  token?: string;
 }
 
 export function attachLogWebSocket(server: http.Server | https.Server): WebSocketServer {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const clients = new Map<WebSocket, ClientMeta>();
 
   const onUpgrade = (
@@ -28,12 +29,24 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
 
   server.on('upgrade', onUpgrade);
 
+  const isClientStillAuthorized = (meta: ClientMeta): boolean => {
+    if (!meta.authenticated || !meta.token) return false;
+    const user = authenticateToken(meta.token);
+    return Boolean(
+      user && !user.passwordChangeRequired && user.effectivePermissions.includes('logs:read')
+    );
+  };
+
   const onLog = (entry: LogEntry) => {
     const payload = JSON.stringify({ type: 'log', entry });
     for (const [ws, meta] of clients.entries()) {
-      if (meta.authenticated && ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
+      if (!meta.authenticated || ws.readyState !== WebSocket.OPEN) continue;
+      if (!isClientStillAuthorized(meta)) {
+        ws.close(4001, 'Session expired or revoked');
+        clients.delete(ws);
+        continue;
       }
+      ws.send(payload);
     }
   };
 
@@ -58,6 +71,12 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
         };
 
         if (msg.type === 'ping') {
+          const meta = clients.get(ws);
+          if (meta?.authenticated && !isClientStillAuthorized(meta)) {
+            ws.close(4001, 'Session expired or revoked');
+            clients.delete(ws);
+            return;
+          }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'pong' }));
           }
@@ -84,7 +103,7 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
           }
 
           clearTimeout(authTimeout);
-          clients.set(ws, { authenticated: true, username: user.username });
+          clients.set(ws, { authenticated: true, username: user.username, token: msg.token });
 
           ws.send(
             JSON.stringify({

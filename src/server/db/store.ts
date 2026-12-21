@@ -16,6 +16,12 @@ import { serverConfig } from '../config.ts';
 
 export interface StoredPanelUser extends PanelUser {
   passwordHash: string;
+  twoFactorEnabled?: boolean;
+  twoFactorSecret?: string | null;
+  twoFactorEnabledAt?: string | null;
+  twoFactorRecoveryCodeHashes?: string[];
+  twoFactorLastUsedStep?: number | null;
+  twoFactorPromptSnoozedUntil?: string | null;
 }
 
 export interface DirectoryMetaRecord {
@@ -212,6 +218,30 @@ class StateStore {
       }
       if (!u.passwordLastChangedAt) {
         u.passwordLastChangedAt = u.createdAt || new Date().toISOString();
+        migrated = true;
+      }
+      if (typeof u.twoFactorEnabled !== 'boolean') {
+        u.twoFactorEnabled = false;
+        migrated = true;
+      }
+      if (u.twoFactorSecret === undefined) {
+        u.twoFactorSecret = null;
+        migrated = true;
+      }
+      if (u.twoFactorEnabledAt === undefined) {
+        u.twoFactorEnabledAt = null;
+        migrated = true;
+      }
+      if (!Array.isArray(u.twoFactorRecoveryCodeHashes)) {
+        u.twoFactorRecoveryCodeHashes = [];
+        migrated = true;
+      }
+      if (u.twoFactorLastUsedStep === undefined) {
+        u.twoFactorLastUsedStep = null;
+        migrated = true;
+      }
+      if (u.twoFactorPromptSnoozedUntil === undefined) {
+        u.twoFactorPromptSnoozedUntil = null;
         migrated = true;
       }
     }

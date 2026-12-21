@@ -12,16 +12,42 @@ import { resolveAuthenticatedUser } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
   createSession,
+  requireAuth,
   requireAuthAllowPasswordChange,
   revokeSession,
   revokeSessionsForUser,
 } from '../auth/session.ts';
+import {
+  buildOtpAuthUri,
+  checkSlidingRateLimit,
+  checkTwoFactorRateLimit,
+  clearPendingTotpSetup,
+  clearTwoFactorTransientStateForUser,
+  consumeTwoFactorChallenge,
+  createPendingTotpSetup,
+  createTwoFactorChallenge,
+  generateRecoveryCodes,
+  getPendingTotpSetup,
+  getTwoFactorChallenge,
+  isRecoveryCodeFormat,
+  recordFailedTwoFactorChallengeAttempt,
+  TOTP_CHALLENGE_TTL_MS,
+  TOTP_ISSUER,
+  TOTP_PENDING_SETUP_TTL_MS,
+  TWO_FACTOR_SNOOZE_DAYS,
+  verifyAndConsumeRecoveryCode,
+  verifyTotpCode,
+} from '../auth/totp.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import { syncOsSambaPassword } from '../samba/osProvisioner.ts';
 
 export const authRouter = Router();
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{3,32}$/;
+const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const LOGIN_IP_MAX_ATTEMPTS = 25;
+const LOGIN_USER_MAX_ATTEMPTS = 10;
+const DUMMY_PASSWORD_HASH = hashPassword('SambaGuard!DummyTimingGuard99');
 
 authRouter.get('/status', (_req, res) => {
   const state = stateStore.get();
@@ -122,6 +148,19 @@ function normalizeForHint(value: string): string {
 }
 
 authRouter.post('/login', (req, res) => {
+  const ipRate = checkSlidingRateLimit(
+    `login-ip:${req.ip || 'unknown'}`,
+    LOGIN_IP_MAX_ATTEMPTS,
+    LOGIN_RATE_WINDOW_MS
+  );
+  if (!ipRate.allowed) {
+    res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de login a partir deste endereço. Aguarde ${ipRate.retryAfterSeconds}s e tente novamente.`,
+    });
+    return;
+  }
+
   const rawInput = String(req.body?.username || '').trim();
   // Strip optional Windows/SMB domain prefix (e.g. WORKGROUP\usuario)
   const stripped = rawInput.includes('\\')
@@ -132,6 +171,19 @@ authRouter.post('/login', (req, res) => {
 
   if (!username || !password) {
     res.status(400).json({ error: 'Informe usuário e senha.' });
+    return;
+  }
+
+  const userRate = checkSlidingRateLimit(
+    `login-user:${username}`,
+    LOGIN_USER_MAX_ATTEMPTS,
+    LOGIN_RATE_WINDOW_MS
+  );
+  if (!userRate.allowed) {
+    res.setHeader('Retry-After', String(userRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de acesso para esta conta. Aguarde ${userRate.retryAfterSeconds}s e tente novamente.`,
+    });
     return;
   }
 
@@ -168,6 +220,10 @@ authRouter.post('/login', (req, res) => {
         passwordExpired: false,
         passwordDaysRemaining: null,
         passwordChangeRequired: false,
+        twoFactorEnabled: false,
+        twoFactorEnabledAt: null,
+        twoFactorRecoveryCodesRemaining: 0,
+        twoFactorPromptSnoozedUntil: null,
       };
 
       logEngine.record({
@@ -189,7 +245,10 @@ authRouter.post('/login', (req, res) => {
       u.username.toLowerCase() === username ||
       (u.email && u.email.trim().toLowerCase() === username)
   );
-  const passwordValid = stored ? verifyPassword(password, stored.passwordHash) : false;
+  // Perform scrypt verification even when account is absent to equalize timing
+  const passwordValid = stored
+    ? verifyPassword(password, stored.passwordHash)
+    : verifyPassword(password, DUMMY_PASSWORD_HASH) && false;
   if (!stored || !stored.active || !passwordValid) {
     let reason = 'usuário não cadastrado para acesso Web';
     if (!stored) {
@@ -236,6 +295,26 @@ authRouter.post('/login', (req, res) => {
     return;
   }
 
+  // If user has 2FA enabled, issue a temporary 5-minute challenge instead of a session token
+  if (stored.twoFactorEnabled && stored.twoFactorSecret) {
+    const challenge = createTwoFactorChallenge(stored.id, stored.username, req.ip || 'unknown');
+    logEngine.record({
+      source: 'panel',
+      level: 'info',
+      username: stored.username,
+      clientIp: req.ip,
+      action: 'auth.2fa_challenge_issued',
+      message: `Credenciais válidas para "${stored.username}"; aguardando verificação em dois fatores (2FA).`,
+    });
+    res.json({
+      requiresTwoFactor: true,
+      challengeToken: challenge.token,
+      username: stored.username,
+      expiresInSeconds: Math.floor(TOTP_CHALLENGE_TTL_MS / 1000),
+    });
+    return;
+  }
+
   const now = new Date().toISOString();
   stateStore.update((draft) => {
     const target = draft.panelUsers.find((u) => u.id === stored.id);
@@ -259,6 +338,148 @@ authRouter.post('/login', (req, res) => {
   });
 
   res.json({ token, user: authUser });
+});
+
+authRouter.post('/login/2fa', (req, res) => {
+  const ipKey = `2fa-ip:${req.ip || 'unknown'}`;
+  const ipRate = checkTwoFactorRateLimit(ipKey);
+  if (!ipRate.allowed) {
+    res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de verificação 2FA. Aguarde ${ipRate.retryAfterSeconds}s e tente novamente.`,
+    });
+    return;
+  }
+
+  const challengeToken = String(req.body?.challengeToken || '').trim();
+  const rawCode = String(req.body?.code || '').trim();
+  const explicitRecovery = req.body?.useRecoveryCode === true;
+
+  if (!challengeToken || !rawCode) {
+    res.status(400).json({ error: 'Informe o código de verificação para concluir o acesso.' });
+    return;
+  }
+
+  const challenge = getTwoFactorChallenge(challengeToken);
+  if (!challenge) {
+    res.status(401).json({
+      error: 'Desafio de verificação expirado ou inválido. Faça login novamente.',
+      code: 'CHALLENGE_EXPIRED',
+    });
+    return;
+  }
+
+  const userRate = checkTwoFactorRateLimit(`2fa-user:${challenge.userId}`);
+  if (!userRate.allowed) {
+    res.setHeader('Retry-After', String(userRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de verificação para esta conta. Aguarde ${userRate.retryAfterSeconds}s.`,
+    });
+    return;
+  }
+
+  const state = stateStore.get();
+  const stored = state.panelUsers.find((u) => u.id === challenge.userId);
+  if (!stored || !stored.active || !stored.twoFactorEnabled || !stored.twoFactorSecret) {
+    consumeTwoFactorChallenge(challengeToken);
+    res.status(401).json({
+      error: 'Sessão de verificação inválida. Faça login novamente.',
+      code: 'CHALLENGE_EXPIRED',
+    });
+    return;
+  }
+
+  const digitsOnly = rawCode.replace(/[\s-]+/g, '');
+  const tryRecovery = explicitRecovery || (!/^\d{6}$/.test(digitsOnly) && isRecoveryCodeFormat(rawCode));
+
+  let usedRecoveryCode = false;
+  let matchedStep: number | null = null;
+  let nextRecoveryHashes = stored.twoFactorRecoveryCodeHashes ?? [];
+
+  if (tryRecovery) {
+    const recCheck = verifyAndConsumeRecoveryCode(rawCode, stored.twoFactorRecoveryCodeHashes);
+    if (!recCheck.valid) {
+      const attemptState = recordFailedTwoFactorChallengeAttempt(challengeToken);
+      logEngine.record({
+        source: 'panel',
+        level: 'warn',
+        username: stored.username,
+        clientIp: req.ip,
+        action: 'auth.2fa_failed',
+        message: `Código de recuperação inválido informado na verificação 2FA de "${stored.username}".`,
+      });
+      res.status(401).json({
+        error: attemptState.exhausted
+          ? 'Limite de tentativas excedido. Volte ao login e inicie uma nova verificação.'
+          : `Código de recuperação inválido ou já utilizado (${attemptState.remainingAttempts} tentativa(s) restante(s)).`,
+        code: attemptState.exhausted ? 'CHALLENGE_EXHAUSTED' : 'INVALID_2FA_CODE',
+      });
+      return;
+    }
+    usedRecoveryCode = true;
+    nextRecoveryHashes = recCheck.remainingHashes;
+  } else {
+    const totpCheck = verifyTotpCode(stored.twoFactorSecret, rawCode, stored.twoFactorLastUsedStep);
+    if (!totpCheck.valid || totpCheck.matchedStep === null) {
+      const attemptState = recordFailedTwoFactorChallengeAttempt(challengeToken);
+      logEngine.record({
+        source: 'panel',
+        level: 'warn',
+        username: stored.username,
+        clientIp: req.ip,
+        action: totpCheck.replayed ? 'auth.2fa_replayed' : 'auth.2fa_failed',
+        message: totpCheck.replayed
+          ? `Tentativa de reutilização do mesmo código TOTP na janela de 30s para "${stored.username}".`
+          : `Código 2FA de 6 dígitos incorreto para "${stored.username}".`,
+      });
+      res.status(401).json({
+        error: attemptState.exhausted
+          ? 'Limite de tentativas excedido. Volte ao login e inicie uma nova verificação.'
+          : totpCheck.replayed
+            ? 'Este código já foi utilizado nesta janela de 30 segundos. Aguarde o próximo código no autenticador.'
+            : `Código do autenticador inválido (${attemptState.remainingAttempts} tentativa(s) restante(s)).`,
+        code: attemptState.exhausted ? 'CHALLENGE_EXHAUSTED' : 'INVALID_2FA_CODE',
+      });
+      return;
+    }
+    matchedStep = totpCheck.matchedStep;
+  }
+
+  consumeTwoFactorChallenge(challengeToken);
+  const now = new Date().toISOString();
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === stored.id);
+    if (!target) return;
+    target.lastLoginAt = now;
+    if (usedRecoveryCode) {
+      target.twoFactorRecoveryCodeHashes = nextRecoveryHashes;
+    } else if (matchedStep !== null) {
+      target.twoFactorLastUsedStep = matchedStep;
+    }
+  });
+
+  const refreshed = stateStore.get();
+  const userRecord = refreshed.panelUsers.find((u) => u.id === stored.id)!;
+  const authUser = resolveAuthenticatedUser(userRecord, refreshed.profiles, refreshed.groups);
+  const token = createSession(userRecord.id, false);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: authUser.username,
+    clientIp: req.ip,
+    action: usedRecoveryCode ? 'auth.login_2fa_recovery' : 'auth.login_2fa',
+    message: usedRecoveryCode
+      ? `Login com 2FA concluído por "${authUser.username}" via código de recuperação (${authUser.twoFactorRecoveryCodesRemaining} restante(s)).`
+      : `Login com 2FA (TOTP) concluído por "${authUser.username}" (${authUser.profileName}).`,
+  });
+
+  res.json({
+    token,
+    user: authUser,
+    usedRecoveryCode,
+    recoveryCodesRemaining: authUser.twoFactorRecoveryCodesRemaining,
+  });
 });
 
 authRouter.get('/me', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
@@ -352,4 +573,300 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, async (req: 
   });
 
   res.json({ ok: true, token: newToken, user: authUser, warning });
+});
+
+// ---------------------------------------------------------------------------
+// Self-Service Two-Factor Authentication (2FA / TOTP)
+// ---------------------------------------------------------------------------
+
+authRouter.get('/2fa/status', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
+  res.json({
+    enabled: user.twoFactorEnabled,
+    enabledAt: user.twoFactorEnabledAt,
+    recoveryCodesRemaining: user.twoFactorRecoveryCodesRemaining,
+    promptSnoozedUntil: user.twoFactorPromptSnoozedUntil,
+    supported: user.id !== 'env-super-admin',
+  });
+});
+
+authRouter.post('/2fa/snooze', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.user || req.user.id === 'env-super-admin') {
+    res.status(400).json({
+      error: 'A conta configurada via variável de ambiente não possui preferências persistentes de 2FA.',
+    });
+    return;
+  }
+
+  const currentUser = req.user;
+  const snoozedUntil = new Date(
+    Date.now() + TWO_FACTOR_SNOOZE_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === currentUser.id);
+    if (target) {
+      target.twoFactorPromptSnoozedUntil = snoozedUntil;
+    }
+  });
+
+  const refreshed = stateStore.get();
+  const updated = refreshed.panelUsers.find((u) => u.id === currentUser.id);
+  const authUser = updated
+    ? resolveAuthenticatedUser(updated, refreshed.profiles, refreshed.groups)
+    : currentUser;
+
+  logEngine.record({
+    source: 'panel',
+    level: 'info',
+    username: currentUser.username,
+    clientIp: req.ip,
+    action: 'auth.2fa_prompt_snoozed',
+    message: `Usuário "${currentUser.username}" adiou o lembrete de configuração 2FA por ${TWO_FACTOR_SNOOZE_DAYS} dias.`,
+  });
+
+  res.json({ ok: true, twoFactorPromptSnoozedUntil: snoozedUntil, user: authUser });
+});
+
+authRouter.post('/2fa/setup/start', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.user || req.user.id === 'env-super-admin') {
+    res.status(400).json({
+      error: 'Contas definidas por variável de ambiente não suportam 2FA persistente. Utilize uma conta cadastrada no painel.',
+    });
+    return;
+  }
+
+  const state = stateStore.get();
+  const stored = state.panelUsers.find((u) => u.id === req.user!.id);
+  if (!stored) {
+    res.status(404).json({ error: 'Conta do usuário não encontrada.' });
+    return;
+  }
+  if (stored.twoFactorEnabled && stored.twoFactorSecret) {
+    res.status(409).json({ error: 'A autenticação em dois fatores já está ativa nesta conta.' });
+    return;
+  }
+
+  const setup = createPendingTotpSetup(stored.id);
+  const otpauthUri = buildOtpAuthUri(stored.username, setup.secret, TOTP_ISSUER);
+
+  res.json({
+    secret: setup.secret,
+    otpauthUri,
+    issuer: TOTP_ISSUER,
+    accountName: stored.username,
+    expiresInSeconds: Math.floor(TOTP_PENDING_SETUP_TTL_MS / 1000),
+  });
+});
+
+authRouter.post('/2fa/setup/confirm', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.user || req.user.id === 'env-super-admin') {
+    res.status(400).json({ error: 'Conta não suportada para 2FA.' });
+    return;
+  }
+
+  const rate = checkTwoFactorRateLimit(`2fa-setup:${req.user.id}`);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de confirmação. Aguarde ${rate.retryAfterSeconds}s.`,
+    });
+    return;
+  }
+
+  const pending = getPendingTotpSetup(req.user.id);
+  if (!pending) {
+    res.status(400).json({
+      error: 'O QR Code de configuração expirou. Gere um novo código para continuar.',
+    });
+    return;
+  }
+
+  const code = String(req.body?.code || '').trim();
+  const verification = verifyTotpCode(pending.secret, code, null);
+  if (!verification.valid || verification.matchedStep === null) {
+    res.status(400).json({
+      error: 'Código de 6 dígitos incorreto. Confira o horário do dispositivo e tente novamente.',
+    });
+    return;
+  }
+
+  const { plainCodes, hashedCodes } = generateRecoveryCodes(8);
+  const now = new Date().toISOString();
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === req.user!.id);
+    if (!target) return;
+    target.twoFactorEnabled = true;
+    target.twoFactorSecret = pending.secret;
+    target.twoFactorEnabledAt = now;
+    target.twoFactorRecoveryCodeHashes = hashedCodes;
+    target.twoFactorLastUsedStep = verification.matchedStep;
+    target.twoFactorPromptSnoozedUntil = null;
+  });
+
+  clearPendingTotpSetup(req.user.id);
+
+  const refreshed = stateStore.get();
+  const updated = refreshed.panelUsers.find((u) => u.id === req.user!.id)!;
+  const authUser = resolveAuthenticatedUser(updated, refreshed.profiles, refreshed.groups);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: authUser.username,
+    clientIp: req.ip,
+    action: 'auth.2fa_enabled',
+    message: `Autenticação em dois fatores (2FA / TOTP) ativada por "${authUser.username}" com 8 códigos de recuperação.`,
+  });
+
+  res.json({ ok: true, user: authUser, recoveryCodes: plainCodes });
+});
+
+authRouter.post('/2fa/recovery-codes/regenerate', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.user || req.user.id === 'env-super-admin') {
+    res.status(400).json({ error: 'Conta não suportada para 2FA.' });
+    return;
+  }
+
+  const rate = checkTwoFactorRateLimit(`2fa-regen:${req.user.id}`);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas. Aguarde ${rate.retryAfterSeconds}s.`,
+    });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword || '');
+  const code = String(req.body?.code || '').trim();
+
+  const state = stateStore.get();
+  const stored = state.panelUsers.find((u) => u.id === req.user!.id);
+  if (!stored || !stored.twoFactorEnabled || !stored.twoFactorSecret) {
+    res.status(400).json({ error: 'A autenticação em dois fatores não está ativa nesta conta.' });
+    return;
+  }
+
+  if (!verifyPassword(currentPassword, stored.passwordHash)) {
+    res.status(401).json({ error: 'Senha atual incorreta.' });
+    return;
+  }
+
+  const verification = verifyTotpCode(stored.twoFactorSecret, code, stored.twoFactorLastUsedStep);
+  if (!verification.valid || verification.matchedStep === null) {
+    res.status(401).json({
+      error: verification.replayed
+        ? 'Este código de 6 dígitos já foi usado nesta janela de 30 segundos. Aguarde o próximo código.'
+        : 'Código de 6 dígitos do autenticador inválido.',
+    });
+    return;
+  }
+
+  const { plainCodes, hashedCodes } = generateRecoveryCodes(8);
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === stored.id);
+    if (!target) return;
+    target.twoFactorRecoveryCodeHashes = hashedCodes;
+    target.twoFactorLastUsedStep = verification.matchedStep;
+  });
+
+  const refreshed = stateStore.get();
+  const updated = refreshed.panelUsers.find((u) => u.id === stored.id)!;
+  const authUser = resolveAuthenticatedUser(updated, refreshed.profiles, refreshed.groups);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: authUser.username,
+    clientIp: req.ip,
+    action: 'auth.2fa_recovery_regenerated',
+    message: `Novos 8 códigos de recuperação 2FA gerados por "${authUser.username}" (códigos anteriores invalidados).`,
+  });
+
+  res.json({ ok: true, user: authUser, recoveryCodes: plainCodes });
+});
+
+authRouter.post('/2fa/disable', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.user || req.user.id === 'env-super-admin') {
+    res.status(400).json({ error: 'Conta não suportada para 2FA.' });
+    return;
+  }
+
+  const rate = checkTwoFactorRateLimit(`2fa-disable:${req.user.id}`);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas. Aguarde ${rate.retryAfterSeconds}s.`,
+    });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword || '');
+  const code = String(req.body?.code || '').trim();
+  const explicitRecovery = req.body?.useRecoveryCode === true;
+
+  const state = stateStore.get();
+  const stored = state.panelUsers.find((u) => u.id === req.user!.id);
+  if (!stored || !stored.twoFactorEnabled || !stored.twoFactorSecret) {
+    res.status(400).json({ error: 'A autenticação em dois fatores já está desativada.' });
+    return;
+  }
+
+  if (!verifyPassword(currentPassword, stored.passwordHash)) {
+    res.status(401).json({ error: 'Senha atual incorreta.' });
+    return;
+  }
+
+  const digitsOnly = code.replace(/[\s-]+/g, '');
+  const tryRecovery = explicitRecovery || (!/^\d{6}$/.test(digitsOnly) && isRecoveryCodeFormat(code));
+
+  if (tryRecovery) {
+    const recCheck = verifyAndConsumeRecoveryCode(code, stored.twoFactorRecoveryCodeHashes);
+    if (!recCheck.valid) {
+      res.status(401).json({ error: 'Código de recuperação inválido ou já utilizado.' });
+      return;
+    }
+  } else {
+    const verification = verifyTotpCode(stored.twoFactorSecret, code, stored.twoFactorLastUsedStep);
+    if (!verification.valid) {
+      res.status(401).json({
+        error: verification.replayed
+          ? 'Este código já foi utilizado nesta janela de 30 segundos. Aguarde o próximo código.'
+          : 'Código do autenticador inválido.',
+      });
+      return;
+    }
+  }
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === stored.id);
+    if (!target) return;
+    target.twoFactorEnabled = false;
+    target.twoFactorSecret = null;
+    target.twoFactorEnabledAt = null;
+    target.twoFactorRecoveryCodeHashes = [];
+    target.twoFactorLastUsedStep = null;
+    target.twoFactorPromptSnoozedUntil = null;
+  });
+
+  clearTwoFactorTransientStateForUser(stored.id);
+  revokeSessionsForUser(stored.id);
+  const newToken = createSession(stored.id, false);
+
+  const refreshed = stateStore.get();
+  const updated = refreshed.panelUsers.find((u) => u.id === stored.id)!;
+  const authUser = resolveAuthenticatedUser(updated, refreshed.profiles, refreshed.groups);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: authUser.username,
+    clientIp: req.ip,
+    action: 'auth.2fa_disabled',
+    message: `Autenticação em dois fatores (2FA) desativada por "${authUser.username}".`,
+  });
+
+  res.json({ ok: true, token: newToken, user: authUser });
 });

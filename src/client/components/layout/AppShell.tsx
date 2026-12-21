@@ -26,6 +26,7 @@ import {
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
+import { TwoFactorModal } from '../auth/TwoFactorModal';
 import type { NavSection } from '../dashboard/OverviewView';
 
 interface NavItem {
@@ -99,14 +100,35 @@ export function AppShell({
   onToggleTheme: () => void;
   children: React.ReactNode;
 }) {
-  const { user, logout, hasPermission, changePassword } = useAuth();
+  const { user, logout, hasPermission, changePassword, snoozeTwoFactorPrompt } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [twoFactorModalOpen, setTwoFactorModalOpen] = useState(false);
+  const [snoozingTwoFactor, setSnoozingTwoFactor] = useState(false);
   const [curPassword, setCurPassword] = useState('');
   const [nextPassword, setNextPassword] = useState('');
   const [confirmNextPassword, setConfirmNextPassword] = useState('');
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdFeedback, setPwdFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const shouldShowTwoFactorBanner = Boolean(
+    user &&
+      user.id !== 'env-super-admin' &&
+      !user.twoFactorEnabled &&
+      (!user.twoFactorPromptSnoozedUntil ||
+        Number.isNaN(Date.parse(user.twoFactorPromptSnoozedUntil)) ||
+        Date.parse(user.twoFactorPromptSnoozedUntil) <= Date.now())
+  );
+
+  const handleSnoozeTwoFactor = async () => {
+    if (snoozingTwoFactor) return;
+    setSnoozingTwoFactor(true);
+    try {
+      await snoozeTwoFactorPrompt();
+    } finally {
+      setSnoozingTwoFactor(false);
+    }
+  };
 
   const isOperatorOrAdmin =
     hasPermission('shares:read') ||
@@ -244,6 +266,35 @@ export function AppShell({
 
           <button
             type="button"
+            onClick={() => {
+              setTwoFactorModalOpen(true);
+              setMobileMenuOpen(false);
+            }}
+            className="w-full inline-flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck
+                className={`h-3.5 w-3.5 ${
+                  user?.twoFactorEnabled
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              Autenticação 2FA
+            </span>
+            <span
+              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                user?.twoFactorEnabled
+                  ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {user?.twoFactorEnabled ? 'Ativo' : 'Inativo'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={openPasswordModal}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
           >
@@ -296,6 +347,34 @@ export function AppShell({
             </div>
             {renderNav()}
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setTwoFactorModalOpen(true);
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full inline-flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldCheck
+                    className={`h-3.5 w-3.5 ${
+                      user?.twoFactorEnabled
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  />
+                  Autenticação 2FA
+                </span>
+                <span
+                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                    user?.twoFactorEnabled
+                      ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {user?.twoFactorEnabled ? 'Ativo' : 'Inativo'}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={openPasswordModal}
@@ -355,8 +434,54 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-6 max-w-[1440px] w-full mx-auto">
+          {shouldShowTwoFactorBanner && (
+            <section
+              aria-label="Recomendação de autenticação em dois fatores"
+              className="mb-6 rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/80 dark:bg-sky-950/30 px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="h-9 w-9 rounded-lg bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-400 flex items-center justify-center shrink-0 mt-0.5">
+                  <ShieldCheck className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Proteja sua conta com autenticação em dois fatores (2FA)
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    A verificação em duas etapas solicita um código temporário de 6 dígitos do seu
+                    aplicativo autenticador além da senha, mantendo seus arquivos e o painel
+                    protegidos mesmo que sua senha vaze ou seja descoberta.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTwoFactorModalOpen(true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3.5 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap"
+                >
+                  Configurar 2FA agora
+                </button>
+                <button
+                  type="button"
+                  disabled={snoozingTwoFactor}
+                  onClick={() => void handleSnoozeTwoFactor()}
+                  className="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                >
+                  {snoozingTwoFactor ? 'Salvando...' : 'Lembrar daqui 3 dias'}
+                </button>
+              </div>
+            </section>
+          )}
+          {children}
+        </main>
       </div>
+
+      {twoFactorModalOpen && (
+        <TwoFactorModal onClose={() => setTwoFactorModalOpen(false)} />
+      )}
 
       {/* Self-service change password modal */}
       {pwdModalOpen && (

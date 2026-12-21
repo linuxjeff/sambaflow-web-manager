@@ -1,15 +1,12 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { DirectoryEntry } from '../../shared/types.ts';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
-
-const execFileAsync = promisify(execFile);
+import { applyOsDirectoryPermissions } from './osProvisioner.ts';
 
 const ENTRY_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-const POSIX_NAME_RE = /^[a-z_][a-z0-9._-]{0,31}$/;
+const POSIX_NAME_RE = /^[a-z_][a-z0-9._-]{1,31}$/;
 const MODE_OCTAL_RE = /^[0-7]{4}$/;
 
 /**
@@ -185,11 +182,15 @@ export function createSubdirectory(
 
 export async function updateDirectoryPermissions(
   targetPath: string,
-  payload: { modeOctal: string; owner: string; group: string }
+  payload: { modeOctal: string; owner: string; group: string },
+  actor?: string
 ): Promise<{ path: string; modeOctal: string; modeSymbolic: string; owner: string; group: string }> {
   const resolved = resolveConfinedPath(targetPath);
   if (!fs.existsSync(resolved)) {
     throw new Error('Caminho não encontrado.');
+  }
+  if (fs.lstatSync(resolved).isSymbolicLink()) {
+    throw new Error('Alteração de permissões em links simbólicos não é permitida.');
   }
 
   const modeOctal = payload.modeOctal.trim();
@@ -204,8 +205,10 @@ export async function updateDirectoryPermissions(
   }
 
   if (serverConfig.mode === 'system') {
-    await execFileAsync('chmod', [modeOctal, '--', resolved]);
-    await execFileAsync('chown', [`${owner}:${group}`, '--', resolved]);
+    const osResult = await applyOsDirectoryPermissions(resolved, modeOctal, owner, group, actor);
+    if (!osResult.ok) {
+      throw new Error(osResult.warning || 'Não foi possível aplicar permissões POSIX no Linux.');
+    }
   } else {
     try {
       fs.chmodSync(resolved, parseInt(modeOctal, 8) & 0o777);

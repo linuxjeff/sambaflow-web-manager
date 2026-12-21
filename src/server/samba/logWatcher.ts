@@ -6,12 +6,15 @@ import type { LogEntry, LogLevel, LogSource } from '../../shared/types.ts';
 import { serverConfig } from '../config.ts';
 
 const MAX_BUFFER = 500;
+const MAX_AUDIT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB automatic compaction cap
+const ROTATION_CHECK_INTERVAL = 50;
 
 class SambaLogEngine extends EventEmitter {
   private entries: LogEntry[] = [];
   private auditFilePath: string;
   private fileOffsets = new Map<string, number>();
   private watchers: fs.FSWatcher[] = [];
+  private writesSinceRotationCheck = 0;
 
   constructor() {
     super();
@@ -40,6 +43,7 @@ class SambaLogEngine extends EventEmitter {
             // Skip malformed line
           }
         }
+        this.compactAuditFileIfNeeded();
       } catch {
         // Ignore read error on first start
       }
@@ -157,12 +161,33 @@ class SambaLogEngine extends EventEmitter {
         encoding: 'utf-8',
         mode: 0o640,
       });
+      this.writesSinceRotationCheck += 1;
+      if (this.writesSinceRotationCheck >= ROTATION_CHECK_INTERVAL) {
+        this.writesSinceRotationCheck = 0;
+        this.compactAuditFileIfNeeded();
+      }
     } catch {
       // Non-fatal if log dir temporarily read-only
     }
 
     this.emit('log', entry);
     return entry;
+  }
+
+  private compactAuditFileIfNeeded(): void {
+    try {
+      const stat = fs.statSync(this.auditFilePath);
+      if (stat.size < MAX_AUDIT_FILE_BYTES) return;
+      const tmpPath = `${this.auditFilePath}.tmp`;
+      const body =
+        this.entries.length > 0
+          ? `${this.entries.map((e) => JSON.stringify(e)).join('\n')}\n`
+          : '';
+      fs.writeFileSync(tmpPath, body, { encoding: 'utf-8', mode: 0o640 });
+      fs.renameSync(tmpPath, this.auditFilePath);
+    } catch {
+      // Non-fatal compaction failure
+    }
   }
 
   public getRecent(options?: {

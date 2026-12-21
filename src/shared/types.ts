@@ -142,6 +142,10 @@ export interface PanelUser {
   passwordLastChangedAt: string;
   createdAt: string;
   lastLoginAt: string | null;
+  twoFactorEnabled?: boolean;
+  twoFactorEnabledAt?: string | null;
+  twoFactorRecoveryCodesRemaining?: number;
+  twoFactorPromptSnoozedUntil?: string | null;
 }
 
 export interface AuthenticatedUser extends PanelUser {
@@ -152,6 +156,33 @@ export interface AuthenticatedUser extends PanelUser {
   passwordExpired: boolean;
   passwordDaysRemaining: number | null;
   passwordChangeRequired: boolean;
+  twoFactorEnabled: boolean;
+  twoFactorEnabledAt: string | null;
+  twoFactorRecoveryCodesRemaining: number;
+  twoFactorPromptSnoozedUntil: string | null;
+}
+
+export interface TwoFactorLoginChallenge {
+  requiresTwoFactor: true;
+  challengeToken: string;
+  username: string;
+  expiresInSeconds: number;
+}
+
+export interface TwoFactorSetupStartResponse {
+  secret: string;
+  otpauthUri: string;
+  issuer: string;
+  accountName: string;
+  expiresInSeconds: number;
+}
+
+export interface TwoFactorStatusResponse {
+  enabled: boolean;
+  enabledAt: string | null;
+  recoveryCodesRemaining: number;
+  promptSnoozedUntil: string | null;
+  supported: boolean;
 }
 
 export interface SambaGlobalConfig {
@@ -300,6 +331,19 @@ export interface ServiceStatus {
   memoryMb: number;
 }
 
+export type MdnsMode = 'avahi' | 'native-mdns' | 'standby';
+
+export interface MdnsStatus {
+  hostname: string;
+  url: string;
+  ip: string | null;
+  mode: MdnsMode;
+  active: boolean;
+  detail: string;
+  protocol: 'http' | 'https';
+  port: number;
+}
+
 export interface SystemOverview {
   mode: 'system' | 'sandbox';
   hostname: string;
@@ -312,6 +356,7 @@ export interface SystemOverview {
   logDirPath: string;
   uptimeSeconds: number;
   services: ServiceStatus[];
+  mdns?: MdnsStatus;
   counts: {
     shares: number;
     activeShares: number;
@@ -346,6 +391,7 @@ export interface SystemSettings {
   restartRequired: boolean;
   avahiInstalled: boolean;
   avahiActive: boolean;
+  mdns?: MdnsStatus;
   mode: 'system' | 'sandbox';
   updatedAt: string;
 }

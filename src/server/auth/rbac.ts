@@ -40,8 +40,16 @@ export function resolveAuthenticatedUser(
     for (const p of g.permissions) permSet.add(p);
   }
 
-  const { passwordHash: _omitted, ...safeUser } = user;
-  void _omitted;
+  const {
+    passwordHash: _omittedPasswordHash,
+    twoFactorSecret: _omittedTotpSecret,
+    twoFactorRecoveryCodeHashes: storedRecoveryHashes,
+    twoFactorLastUsedStep: _omittedLastUsedStep,
+    ...safeUser
+  } = user;
+  void _omittedPasswordHash;
+  void _omittedTotpSecret;
+  void _omittedLastUsedStep;
 
   const passwordMaxAgeDays =
     typeof safeUser.passwordMaxAgeDays === 'number'
@@ -50,6 +58,16 @@ export function resolveAuthenticatedUser(
   const passwordLastChangedAt = safeUser.passwordLastChangedAt || safeUser.createdAt;
   const mustChangePassword = Boolean(safeUser.mustChangePassword);
   const exp = computePasswordExpiration(passwordLastChangedAt, passwordMaxAgeDays);
+
+  const twoFactorEnabled = Boolean(user.twoFactorEnabled && user.twoFactorSecret);
+  const twoFactorEnabledAt = twoFactorEnabled ? user.twoFactorEnabledAt ?? null : null;
+  const twoFactorRecoveryCodesRemaining = twoFactorEnabled && Array.isArray(storedRecoveryHashes)
+    ? storedRecoveryHashes.length
+    : 0;
+  const twoFactorPromptSnoozedUntil =
+    typeof user.twoFactorPromptSnoozedUntil === 'string' && user.twoFactorPromptSnoozedUntil
+      ? user.twoFactorPromptSnoozedUntil
+      : null;
 
   return {
     ...safeUser,
@@ -61,5 +79,9 @@ export function resolveAuthenticatedUser(
     effectivePermissions: Array.from(permSet),
     ...exp,
     passwordChangeRequired: mustChangePassword || exp.passwordExpired,
+    twoFactorEnabled,
+    twoFactorEnabledAt,
+    twoFactorRecoveryCodesRemaining,
+    twoFactorPromptSnoozedUntil,
   };
 }

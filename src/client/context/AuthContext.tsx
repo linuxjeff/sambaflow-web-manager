@@ -1,5 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import type { AuthenticatedUser, PermissionKey } from '../../shared/types';
+import type {
+  AuthenticatedUser,
+  PermissionKey,
+  TwoFactorLoginChallenge,
+} from '../../shared/types';
 import { apiRequest } from '../services/api';
 
 interface AuthStatus {
@@ -8,12 +12,19 @@ interface AuthStatus {
   mode: 'system' | 'sandbox';
 }
 
+export type LoginResult = { requiresTwoFactor: false } | TwoFactorLoginChallenge;
+
 interface AuthContextValue {
   token: string | null;
   user: AuthenticatedUser | null;
   status: AuthStatus | null;
   loading: boolean;
-  login: (username: string, password: string) => Promise<void>;
+  login: (username: string, password: string) => Promise<LoginResult>;
+  verifyTwoFactorLogin: (
+    challengeToken: string,
+    code: string,
+    useRecoveryCode?: boolean
+  ) => Promise<{ usedRecoveryCode: boolean; recoveryCodesRemaining: number }>;
   setupInitialAdmin: (payload: {
     username: string;
     fullName: string;
@@ -21,6 +32,8 @@ interface AuthContextValue {
     password: string;
   }) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  snoozeTwoFactorPrompt: () => Promise<void>;
+  updateAuthSession: (nextUser: AuthenticatedUser, nextToken?: string) => void;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   hasPermission: (perm: PermissionKey) => boolean;
@@ -39,6 +52,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await apiRequest<AuthStatus>('/api/auth/status');
       setStatus(res);
+    } catch {
+      // Avoid unhandled promise rejection during brief backend restarts
+      setStatus((prev) =>
+        prev ?? { requiresInitialSetup: false, hasEnvAdmin: false, mode: 'system' }
+      );
     } finally {
       setLoading(false);
     }
@@ -48,15 +66,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void fetchAuthStatus();
   }, [fetchAuthStatus]);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const res = await apiRequest<{ token: string; user: AuthenticatedUser }>('/api/auth/login', {
+  const login = useCallback(async (username: string, password: string): Promise<LoginResult> => {
+    const res = await apiRequest<
+      | { token: string; user: AuthenticatedUser; requiresTwoFactor?: false }
+      | TwoFactorLoginChallenge
+    >('/api/auth/login', {
       method: 'POST',
       body: { username, password },
     });
+
+    if ('requiresTwoFactor' in res && res.requiresTwoFactor) {
+      return res;
+    }
+
     setToken(res.token);
     setUser(res.user);
     setStatus((prev) => (prev ? { ...prev, requiresInitialSetup: false } : prev));
+    return { requiresTwoFactor: false };
   }, []);
+
+  const verifyTwoFactorLogin = useCallback(
+    async (challengeToken: string, code: string, useRecoveryCode = false) => {
+      const res = await apiRequest<{
+        token: string;
+        user: AuthenticatedUser;
+        usedRecoveryCode?: boolean;
+        recoveryCodesRemaining?: number;
+      }>('/api/auth/login/2fa', {
+        method: 'POST',
+        body: { challengeToken, code, useRecoveryCode },
+      });
+      setToken(res.token);
+      setUser(res.user);
+      setStatus((prev) => (prev ? { ...prev, requiresInitialSetup: false } : prev));
+      return {
+        usedRecoveryCode: Boolean(res.usedRecoveryCode),
+        recoveryCodesRemaining: res.recoveryCodesRemaining ?? res.user.twoFactorRecoveryCodesRemaining,
+      };
+    },
+    []
+  );
 
   const setupInitialAdmin = useCallback(
     async (payload: { username: string; fullName: string; email: string; password: string }) => {
@@ -87,6 +136,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [token]
   );
+
+  const snoozeTwoFactorPrompt = useCallback(async () => {
+    if (!token) throw new Error('Sessão não encontrada.');
+    const res = await apiRequest<{
+      ok: boolean;
+      twoFactorPromptSnoozedUntil: string;
+      user: AuthenticatedUser;
+    }>('/api/auth/2fa/snooze', {
+      method: 'POST',
+      token,
+    });
+    setUser(res.user);
+  }, [token]);
+
+  const updateAuthSession = useCallback((nextUser: AuthenticatedUser, nextToken?: string) => {
+    if (nextToken) {
+      setToken(nextToken);
+    }
+    setUser(nextUser);
+  }, []);
 
   const logout = useCallback(async () => {
     if (token) {
@@ -123,8 +192,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         status,
         loading,
         login,
+        verifyTwoFactorLogin,
         setupInitialAdmin,
         changePassword,
+        snoozeTwoFactorPrompt,
+        updateAuthSession,
         logout,
         refreshUser,
         hasPermission,

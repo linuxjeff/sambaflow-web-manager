@@ -50,6 +50,9 @@ case "$1" in
     if ! grep -q '^TLS_ENABLED=' "$ENV_FILE"; then
       printf 'TLS_ENABLED=false\n' >> "$ENV_FILE"
     fi
+    if ! grep -q '^APP_MDNS_HOSTNAME=' "$ENV_FILE"; then
+      printf 'APP_MDNS_HOSTNAME=sambaguard.local\n' >> "$ENV_FILE"
+    fi
     if ! grep -q '^SESSION_SECRET=.\+' "$ENV_FILE"; then
       GENERATED_SECRET="$(openssl rand -hex 32)"
       if grep -q '^SESSION_SECRET=' "$ENV_FILE"; then
@@ -74,14 +77,16 @@ case "$1" in
       fi
     fi
 
-    # 5b. Publicar servico mDNS inicial no Avahi (descoberta no GNOME Nautilus) se instalado
+    # 5b. Ler parametros ativos e garantir descritor Avahi em /etc/avahi/services/sambaguard.service
     ACTIVE_PORT="$(grep -E '^PORT=[0-9]+' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
     [ -n "$ACTIVE_PORT" ] || ACTIVE_PORT="80"
     ACTIVE_HTTPS_PORT="$(grep -E '^HTTPS_PORT=[0-9]+' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
     [ -n "$ACTIVE_HTTPS_PORT" ] || ACTIVE_HTTPS_PORT="443"
     TLS_STATE="$(grep -E '^TLS_ENABLED=' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+    MDNS_HOST="$(grep -E '^APP_MDNS_HOSTNAME=' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+    [ -n "$MDNS_HOST" ] || MDNS_HOST="sambaguard.local"
+
     if [ -d /etc/avahi/services ] && [ ! -f /etc/avahi/services/sambaguard.service ]; then
-      HOST_SHORT="$(hostname -s 2>/dev/null || echo sambaguard)"
       if [ "$TLS_STATE" = "true" ]; then
         WEB_SVC_TYPE="_https._tcp"
         WEB_SVC_PORT="$ACTIVE_HTTPS_PORT"
@@ -93,13 +98,14 @@ case "$1" in
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
-  <name replace-wildcards="yes">${HOST_SHORT} (SambaGuard)</name>
+  <name replace-wildcards="yes">%h (SambaGuard)</name>
   <service>
     <type>_smb._tcp</type>
     <port>445</port>
   </service>
   <service>
     <type>${WEB_SVC_TYPE}</type>
+    <host-name>${MDNS_HOST}</host-name>
     <port>${WEB_SVC_PORT}</port>
     <txt-record>path=/</txt-record>
   </service>
@@ -108,18 +114,21 @@ EOF
       chmod 0644 /etc/avahi/services/sambaguard.service || true
     fi
 
-    # 6. Habilitar e iniciar servicos Samba e SambaGuard via systemd
+    # 6. Habilitar e iniciar Avahi, Samba e SambaGuard via systemd
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
       systemctl daemon-reload || true
+      if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
+        systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
+        systemctl start avahi-daemon.service >/dev/null 2>&1 || true
+        systemctl reload-or-restart avahi-daemon.service >/dev/null 2>&1 || true
+      fi
       systemctl enable smbd.service nmbd.service sambaguard-web.service || true
       systemctl restart smbd.service || systemctl start smbd.service || true
       systemctl restart nmbd.service || systemctl start nmbd.service || true
-      if systemctl list-unit-files avahi-daemon.service >/dev/null 2>&1; then
-        systemctl reload-or-restart avahi-daemon.service >/dev/null 2>&1 || true
-      fi
       systemctl restart sambaguard-web.service || true
     elif command -v systemctl >/dev/null 2>&1; then
-      # Em ambientes chroot/container (ex.: CI), apenas habilita a unidade
+      # Em ambientes chroot/container (ex.: CI), apenas habilita as unidades
+      systemctl enable avahi-daemon.service >/dev/null 2>&1 || true
       systemctl enable sambaguard-web.service >/dev/null 2>&1 || true
     fi
 
@@ -135,6 +144,22 @@ EOF
         ufw allow 5353/udp comment "SambaGuard mDNS" >/dev/null 2>&1 || true
       fi
     fi
+
+    # 8. Exibir URL mDNS pronta para acesso na rede local
+    if [ "$TLS_STATE" = "true" ]; then
+      if [ "$ACTIVE_HTTPS_PORT" = "443" ]; then
+        READY_URL="https://${MDNS_HOST}"
+      else
+        READY_URL="https://${MDNS_HOST}:${ACTIVE_HTTPS_PORT}"
+      fi
+    else
+      if [ "$ACTIVE_PORT" = "80" ]; then
+        READY_URL="http://${MDNS_HOST}"
+      else
+        READY_URL="http://${MDNS_HOST}:${ACTIVE_PORT}"
+      fi
+    fi
+    echo "SambaGuard configurado com sucesso! Acesso na rede local (mDNS): ${READY_URL}"
     ;;
 esac
 

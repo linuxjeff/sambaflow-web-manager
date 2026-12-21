@@ -14,6 +14,7 @@ import {
   requirePermission,
   revokeSessionsForUser,
 } from '../auth/session.ts';
+import { clearTwoFactorTransientStateForUser } from '../auth/totp.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import { syncOsSambaPassword } from '../samba/osProvisioner.ts';
@@ -519,4 +520,48 @@ rbacRouter.delete('/users/:id', requirePermission('rbac:manage'), (req: AuthedRe
   });
 
   res.json({ ok: true });
+});
+
+rbacRouter.post('/users/:id/reset-2fa', requirePermission('rbac:manage'), (req: AuthedRequest, res) => {
+  const { id } = req.params;
+  const state = stateStore.get();
+  const existing = state.panelUsers.find((u) => u.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'Usuário do painel não encontrado.' });
+    return;
+  }
+
+  if (!existing.twoFactorEnabled && !existing.twoFactorSecret) {
+    res.status(400).json({ error: 'Este usuário não possui autenticação em dois fatores ativa.' });
+    return;
+  }
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === id);
+    if (!target) return;
+    target.twoFactorEnabled = false;
+    target.twoFactorSecret = null;
+    target.twoFactorEnabledAt = null;
+    target.twoFactorRecoveryCodeHashes = [];
+    target.twoFactorLastUsedStep = null;
+    target.twoFactorPromptSnoozedUntil = null;
+  });
+
+  clearTwoFactorTransientStateForUser(id);
+  revokeSessionsForUser(id);
+
+  const next = stateStore.get();
+  const updated = next.panelUsers.find((u) => u.id === id)!;
+  const safeUser = resolveAuthenticatedUser(updated, next.profiles, next.groups);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: req.user?.username,
+    clientIp: req.ip,
+    action: 'rbac.user_2fa_reset',
+    message: `2FA do usuário "${existing.username}" resetado pelo administrador "${req.user?.username}". Todas as sessões anteriores foram invalidadas.`,
+  });
+
+  res.json({ ok: true, user: safeUser, selfReset: req.user?.id === id });
 });

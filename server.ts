@@ -15,7 +15,13 @@ import { rbacRouter } from './src/server/routes/rbacRoutes.ts';
 import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
 import { sharesRouter } from './src/server/routes/sharesRoutes.ts';
 import { startShareExpirationScheduler } from './src/server/samba/delegationManager.ts';
+import { logEngine } from './src/server/samba/logWatcher.ts';
 import { initializeSmbConfOnBoot } from './src/server/samba/systemAdapter.ts';
+import {
+  DEFAULT_MDNS_HOSTNAME,
+  mdnsService,
+  normalizeAndValidateMdnsHostname,
+} from './src/server/network/mdnsService.ts';
 import {
   getRuntimeListenerState,
   loadTlsCredentials,
@@ -76,12 +82,15 @@ async function bootstrap(): Promise<void> {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  if (useHttps) {
-    app.use((_req, res, next) => {
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (useHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-      next();
-    });
-  }
+    }
+    next();
+  });
 
   // Healthcheck for systemd / Debian postinst verification
   app.get('/api/health', (_req, res) => {
@@ -123,7 +132,7 @@ async function bootstrap(): Promise<void> {
       )
     : http.createServer(app);
 
-  attachLogWebSocket(server);
+  const logWss = attachLogWebSocket(server);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -166,10 +175,82 @@ async function bootstrap(): Promise<void> {
     });
   }
 
+  const envMdns = serverConfig.mdnsHostnameEnv
+    ? normalizeAndValidateMdnsHostname(serverConfig.mdnsHostnameEnv)
+    : null;
+  const stateMdns = normalizeAndValidateMdnsHostname(
+    state.systemSettings.mdnsName || DEFAULT_MDNS_HOSTNAME
+  );
+  const initialMdnsHostname = envMdns?.valid
+    ? envMdns.hostname
+    : stateMdns.valid
+      ? stateMdns.hostname
+      : DEFAULT_MDNS_HOSTNAME;
+
   server.listen(listenPort, '0.0.0.0', () => {
     console.log(
       `[SambaGuard] Escutando em ${activeProtocol}://0.0.0.0:${listenPort} (modo: ${serverConfig.mode}${useHttps ? ', HTTP desativado' : ''})`
     );
+    void mdnsService
+      .start({
+        hostname: initialMdnsHostname,
+        protocol: activeProtocol,
+        port: listenPort,
+      })
+      .then((status) => {
+        console.log(
+          `[SambaGuard] mDNS (${status.mode}): ${status.url}${status.ip ? ` → ${status.ip}` : ''}`
+        );
+      })
+      .catch((err) => {
+        console.warn('[SambaGuard] Aviso ao inicializar mDNS (seguindo em standby):', err);
+      });
+  });
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[SambaGuard] Recebido ${signal}. Encerrando mDNS e servidor web...`);
+    try {
+      await mdnsService.stop();
+    } catch {
+      // Best-effort cleanup
+    }
+    try {
+      for (const client of logWss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // Ignore already closed client sockets
+        }
+      }
+      logWss.close();
+    } catch {
+      // Best-effort WebSocket cleanup
+    }
+    try {
+      logEngine.shutdown();
+    } catch {
+      // Best-effort watcher cleanup
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+    const forceExitTimer = setTimeout(() => process.exit(0), 5_000);
+    if (typeof forceExitTimer.unref === 'function') {
+      forceExitTimer.unref();
+    }
+  };
+
+  process.once('SIGINT', () => {
+    void handleShutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
   });
 }
 

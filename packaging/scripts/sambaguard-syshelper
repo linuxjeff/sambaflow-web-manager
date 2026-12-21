@@ -202,6 +202,26 @@ cmd_sync_share_dir() {
   fi
 }
 
+cmd_chmod_chown() {
+  local target_path="${1:-}"
+  local mode_octal="${2:-}"
+  local owner="${3:-}"
+  local group="${4:-}"
+
+  validate_share_path "$target_path"
+  [[ ! -L "$target_path" ]] || die "Alteracao de permissoes em links simbolicos nao e permitida."
+  [[ -e "$target_path" ]] || die "Caminho nao encontrado: $target_path"
+  [[ "$mode_octal" =~ ^[0-7]{4}$ ]] || die "Modo octal invalido: $mode_octal"
+  validate_unix_name "$owner"
+  validate_unix_name "$group"
+
+  id -u "$owner" >/dev/null 2>&1 || die "Usuario POSIX inexistente no sistema: $owner"
+  getent group "$group" >/dev/null 2>&1 || die "Grupo POSIX inexistente no sistema: $group"
+
+  chmod "$mode_octal" -- "$target_path"
+  chown "${owner}:${group}" -- "$target_path"
+}
+
 cmd_reload_smbd() {
   local close_shares_csv="${1:-}"
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -259,6 +279,11 @@ cmd_apply_system_settings() {
     else
       printf 'TLS_ENABLED=%s\n' "$tls_bool" >> "$env_file"
     fi
+    if grep -q '^APP_MDNS_HOSTNAME=' "$env_file"; then
+      sed -i "s|^APP_MDNS_HOSTNAME=.*|APP_MDNS_HOSTNAME=${mdns_name}.local|" "$env_file"
+    else
+      printf 'APP_MDNS_HOSTNAME=%s.local\n' "$mdns_name" >> "$env_file"
+    fi
     chown sambaguard:sambaguard "$env_file" || true
     chmod 0600 "$env_file" || true
   fi
@@ -299,6 +324,7 @@ cmd_apply_system_settings() {
   </service>
   <service>
     <type>${web_svc_type}</type>
+    <host-name>${mdns_name}.local</host-name>
     <port>${web_svc_port}</port>
     <txt-record>path=/</txt-record>
   </service>
@@ -354,6 +380,7 @@ case "$SUBCMD" in
   set-password)           cmd_set_password "$@" ;;
   delete-user)            cmd_delete_user "$@" ;;
   sync-share-dir)         cmd_sync_share_dir "$@" ;;
+  chmod-chown)            cmd_chmod_chown "$@" ;;
   reload-smbd)            cmd_reload_smbd "$@" ;;
   apply-system-settings)  cmd_apply_system_settings "$@" ;;
   restart-panel)          cmd_restart_panel "$@" ;;

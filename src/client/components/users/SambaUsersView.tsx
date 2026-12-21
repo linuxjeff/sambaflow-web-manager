@@ -10,6 +10,8 @@ import {
   EyeOff,
   KeyRound,
   Plus,
+  ShieldCheck,
+  ShieldOff,
   Trash2,
   UserPlus,
   Users,
@@ -132,12 +134,17 @@ function getUserAccessibleShareNames(user: SambaUserAccount, shares: SambaShare[
 }
 
 export function SambaUsersView() {
-  const { token, hasPermission } = useAuth();
+  const { token, hasPermission, logout } = useAuth();
   const [tab, setTab] = useState<'users' | 'groups' | 'matrix'>('users');
   const [users, setUsers] = useState<SambaUserAccount[]>([]);
   const [groups, setGroups] = useState<SambaGroup[]>([]);
   const [shares, setShares] = useState<SambaShare[]>([]);
   const [webAccessUsernames, setWebAccessUsernames] = useState<string[]>([]);
+  const [twoFactorStatusByUsername, setTwoFactorStatusByUsername] = useState<
+    Record<string, { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }>
+  >({});
+  const [resetConfirmUser, setResetConfirmUser] = useState<SambaUserAccount | null>(null);
+  const [resetting2fa, setResetting2fa] = useState(false);
   const [selectedShareId, setSelectedShareId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -176,6 +183,7 @@ export function SambaUsersView() {
 
   const canWriteUsers = hasPermission('users:write');
   const canManageMatrix = hasPermission('permissions:manage');
+  const canManageRbac = hasPermission('rbac:manage');
 
   const loadAll = useCallback(async () => {
     if (!token) return;
@@ -186,11 +194,16 @@ export function SambaUsersView() {
         groups: SambaGroup[];
         shares: SambaShare[];
         webAccessUsernames?: string[];
+        twoFactorStatusByUsername?: Record<
+          string,
+          { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }
+        >;
       }>('/api/samba', { token });
       setUsers(res.users);
       setGroups(res.groups);
       setShares(res.shares);
       setWebAccessUsernames(res.webAccessUsernames ?? []);
+      setTwoFactorStatusByUsername(res.twoFactorStatusByUsername ?? {});
       setSelectedShareId((prev) => prev || res.shares[0]?.id || '');
     } catch (err) {
       setNotice({
@@ -377,6 +390,37 @@ export function SambaUsersView() {
         kind: 'err',
         text: err instanceof Error ? err.message : 'Erro ao excluir usuário.',
       });
+    }
+  };
+
+  const handleConfirmReset2fa = async () => {
+    if (!token || !resetConfirmUser || resetting2fa) return;
+    setResetting2fa(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; selfReset?: boolean }>(
+        `/api/samba/users/${resetConfirmUser.id}/reset-2fa`,
+        { method: 'POST', token }
+      );
+      const targetUsername = resetConfirmUser.username;
+      setResetConfirmUser(null);
+      if (res.selfReset) {
+        await logout();
+        return;
+      }
+      setNotice({
+        kind: 'ok',
+        text: `2FA de "${targetUsername}" resetado com sucesso. Todas as sessões anteriores foram encerradas.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao resetar 2FA do usuário.',
+      });
+      setResetConfirmUser(null);
+    } finally {
+      setResetting2fa(false);
     }
   };
 
@@ -587,6 +631,7 @@ export function SambaUsersView() {
                 <th className="px-4 py-3">Pastas liberadas</th>
                 <th className="px-4 py-3">Acesso</th>
                 <th className="px-4 py-3">Política de Senha</th>
+                <th className="px-4 py-3">2FA</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-5 py-3 text-right">Ações</th>
               </tr>
@@ -594,14 +639,21 @@ export function SambaUsersView() {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
                     Carregando usuários...
                   </td>
                 </tr>
               ) : (
                 users.map((u) => {
                   const pwdStatus = computeSambaPasswordStatus(u);
-                  const hasWeb = webAccessUsernames.includes(u.username.toLowerCase());
+                  const lowerUser = u.username.toLowerCase();
+                  const hasWeb = webAccessUsernames.includes(lowerUser);
+                  const twoFactorInfo = twoFactorStatusByUsername[lowerUser];
+                  const canResetThisUser2fa = Boolean(
+                    canWriteUsers &&
+                      twoFactorInfo?.enabled &&
+                      (!twoFactorInfo.isAdminProfile || canManageRbac)
+                  );
                   const shareNames = getUserAccessibleShareNames(u, shares);
                   return (
                     <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
@@ -641,6 +693,18 @@ export function SambaUsersView() {
                         </span>
                         <span className={pwdStatus.toneClass}>{pwdStatus.stateLabel}</span>
                       </td>
+                      <td className="px-4 py-3.5 text-xs whitespace-nowrap">
+                        {!hasWeb && !twoFactorInfo ? (
+                          <span className="text-slate-400">—</span>
+                        ) : twoFactorInfo?.enabled ? (
+                          <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            2FA ativo
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 dark:text-slate-400">Sem 2FA</span>
+                        )}
+                      </td>
                       <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
                         <span
                           className={
@@ -655,6 +719,16 @@ export function SambaUsersView() {
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
                         {canWriteUsers ? (
                           <div className="inline-flex items-center gap-2">
+                            {canResetThisUser2fa && (
+                              <button
+                                type="button"
+                                onClick={() => setResetConfirmUser(u)}
+                                className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                              >
+                                <ShieldOff className="h-3 w-3" />
+                                Resetar 2FA
+                              </button>
+                            )}
                             {!hasWeb && u.enabled && (
                               <button
                                 type="button"
@@ -691,6 +765,52 @@ export function SambaUsersView() {
             </tbody>
           </table>
         </section>
+      )}
+
+      {/* Admin 2FA Reset Confirmation Modal */}
+      {resetConfirmUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-9 w-9 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+                <ShieldOff className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Resetar 2FA de {resetConfirmUser.username}?
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  A chave do autenticador e os códigos de recuperação de{' '}
+                  <strong>{resetConfirmUser.fullName}</strong> serão removidos, e{' '}
+                  <strong>todas as sessões anteriores desse usuário serão encerradas</strong>. Ele
+                  poderá entrar novamente com senha e configurar um novo autenticador.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={resetting2fa}
+                onClick={() => setResetConfirmUser(null)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={resetting2fa}
+                onClick={() => void handleConfirmReset2fa()}
+                className="rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-white"
+              >
+                {resetting2fa ? 'Resetando...' : 'Confirmar reset de 2FA'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {tab === 'groups' && (

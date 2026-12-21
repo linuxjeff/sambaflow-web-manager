@@ -6,6 +6,7 @@ import type { ServiceStatus, SystemOverview } from '../../shared/types.ts';
 import { getActiveSessionCount } from '../auth/session.ts';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
+import { mdnsService } from '../network/mdnsService.ts';
 import { logEngine } from './logWatcher.ts';
 import {
   provisionOsGroup,
@@ -129,6 +130,7 @@ export async function getSystemOverview(): Promise<SystemOverview> {
     logDirPath: serverConfig.logDirPath,
     uptimeSeconds: Math.floor(os.uptime()),
     services: [smbd, nmbd, panelService],
+    mdns: mdnsService.getStatus(),
     counts: {
       shares: state.shares.length,
       activeShares: state.shares.filter((s) => isShareCurrentlyActive(s)).length,

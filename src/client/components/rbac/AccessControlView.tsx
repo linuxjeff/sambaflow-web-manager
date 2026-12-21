@@ -9,6 +9,8 @@ import {
   KeyRound,
   Pencil,
   Plus,
+  ShieldCheck,
+  ShieldOff,
   Trash2,
   UserPlus,
   X,
@@ -45,12 +47,14 @@ interface RbacOverviewResponse {
 }
 
 export function AccessControlView() {
-  const { token, user: currentUser, refreshUser } = useAuth();
+  const { token, user: currentUser, refreshUser, logout } = useAuth();
   const [tab, setTab] = useState<'users' | 'profiles' | 'groups'>('users');
   const [data, setData] = useState<RbacOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [resetConfirmUser, setResetConfirmUser] = useState<AuthenticatedUser | null>(null);
+  const [resetting2fa, setResetting2fa] = useState(false);
 
   // Panel user modal
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -254,6 +258,37 @@ export function AccessControlView() {
         kind: 'err',
         text: err instanceof Error ? err.message : 'Erro ao remover conta.',
       });
+    }
+  };
+
+  const handleConfirmReset2fa = async () => {
+    if (!token || !resetConfirmUser || resetting2fa) return;
+    setResetting2fa(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; selfReset?: boolean }>(
+        `/api/rbac/users/${resetConfirmUser.id}/reset-2fa`,
+        { method: 'POST', token }
+      );
+      const targetUsername = resetConfirmUser.username;
+      setResetConfirmUser(null);
+      if (res.selfReset) {
+        await logout();
+        return;
+      }
+      setNotice({
+        kind: 'ok',
+        text: `2FA de "${targetUsername}" resetado com sucesso. Todas as sessões anteriores foram encerradas.`,
+      });
+      await loadRbac();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao resetar 2FA do usuário.',
+      });
+      setResetConfirmUser(null);
+    } finally {
+      setResetting2fa(false);
     }
   };
 
@@ -485,6 +520,7 @@ export function AccessControlView() {
                 <th className="px-4 py-3">Grupos de Permissão</th>
                 <th className="px-4 py-3 text-right">Permissões efetivas</th>
                 <th className="px-4 py-3">Política de Senha</th>
+                <th className="px-4 py-3">2FA</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-5 py-3 text-right">Ações</th>
               </tr>
@@ -492,13 +528,13 @@ export function AccessControlView() {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
                     Carregando operadores...
                   </td>
                 </tr>
               ) : !data || data.users.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
                     Nenhuma conta cadastrada no banco local.
                   </td>
                 </tr>
@@ -551,6 +587,16 @@ export function AccessControlView() {
                         </span>
                         <span className={policyTone}>{policyState}</span>
                       </td>
+                      <td className="px-4 py-3.5 text-xs whitespace-nowrap">
+                        {u.twoFactorEnabled ? (
+                          <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            2FA ativo
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 dark:text-slate-400">Sem 2FA</span>
+                        )}
+                      </td>
                       <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
                         <span
                           className={
@@ -562,27 +608,37 @@ export function AccessControlView() {
                           {u.active ? 'Ativo' : 'Desativado'}
                         </span>
                       </td>
-                    <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openEditUser(u)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          Editar
-                        </button>
-                        {u.id !== currentUser?.id && (
+                      <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          {u.twoFactorEnabled && (
+                            <button
+                              type="button"
+                              onClick={() => setResetConfirmUser(u)}
+                              className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                            >
+                              <ShieldOff className="h-3 w-3" />
+                              Resetar 2FA
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => void handleDeleteUser(u)}
-                            className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            onClick={() => openEditUser(u)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                           >
-                            <Trash2 className="h-3 w-3" />
-                            Excluir
+                            <Pencil className="h-3 w-3" />
+                            Editar
                           </button>
-                        )}
-                      </div>
+                          {u.id !== currentUser?.id && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(u)}
+                              className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Excluir
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -591,6 +647,52 @@ export function AccessControlView() {
             </tbody>
           </table>
         </section>
+      )}
+
+      {/* Admin 2FA Reset Confirmation Modal */}
+      {resetConfirmUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-9 w-9 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+                <ShieldOff className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Resetar 2FA de {resetConfirmUser.username}?
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  A chave TOTP e todos os códigos de recuperação de{' '}
+                  <strong>{resetConfirmUser.fullName}</strong> serão removidos, e{' '}
+                  <strong>todas as sessões ativas desse usuário serão encerradas imediatamente</strong>.
+                  Ele voltará a entrar apenas com senha até configurar um novo autenticador.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={resetting2fa}
+                onClick={() => setResetConfirmUser(null)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={resetting2fa}
+                onClick={() => void handleConfirmReset2fa()}
+                className="rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-white"
+              >
+                {resetting2fa ? 'Resetando...' : 'Confirmar reset de 2FA'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Tab 2: Administrative Profiles */}

@@ -1,6 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, RotateCcw, Play, Square, ArrowUpRight, CheckCircle2, AlertTriangle } from 'lucide-react';
-import type { LogEntry, SystemOverview } from '../../../shared/types';
+import {
+  RefreshCw,
+  RotateCcw,
+  Play,
+  Square,
+  ArrowUpRight,
+  CheckCircle2,
+  AlertTriangle,
+  Copy,
+  Check,
+  ExternalLink,
+} from 'lucide-react';
+import type { LogEntry, MdnsMode, SystemOverview } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 
@@ -25,13 +36,30 @@ function formatUptime(seconds: number): string {
   return `${mins}m`;
 }
 
+function isSafeHttpUrl(url: string): boolean {
+  return url.startsWith('http://') || url.startsWith('https://');
+}
+
+function formatMdnsModeLabel(mode: MdnsMode): string {
+  if (mode === 'avahi') return 'Avahi';
+  if (mode === 'native-mdns') return 'mDNS nativo';
+  return 'Standby';
+}
+
 export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection) => void }) {
   const { token, hasPermission } = useAuth();
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [recentLogs, setRecentLogs] = useState<LogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyService, setBusyService] = useState<string | null>(null);
+  const [copiedMdns, setCopiedMdns] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const handleCopyMdnsUrl = (url: string) => {
+    void navigator.clipboard?.writeText(url);
+    setCopiedMdns(true);
+    window.setTimeout(() => setCopiedMdns(false), 2000);
+  };
 
   const loadData = useCallback(async () => {
     if (!token) return;
@@ -335,6 +363,55 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
                   {overview?.hostname}
                 </dd>
               </div>
+              {overview?.mdns && isSafeHttpUrl(overview.mdns.url) && (
+                <div className="pt-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                      Acesso local (.local)
+                    </dt>
+                    <span
+                      className={`text-[11px] font-medium whitespace-nowrap ${
+                        overview.mdns.active
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {overview.mdns.active
+                        ? `Ativo · ${formatMdnsModeLabel(overview.mdns.mode)}`
+                        : formatMdnsModeLabel(overview.mdns.mode)}
+                      {overview.mdns.ip ? ` · ${overview.mdns.ip}` : ''}
+                    </span>
+                  </div>
+                  <dd className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-2.5 py-1.5">
+                    <a
+                      href={overview.mdns.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline truncate min-w-0"
+                    >
+                      <span className="truncate">{overview.mdns.url}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyMdnsUrl(overview.mdns!.url)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      {copiedMdns ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          Copiado
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copiar
+                        </>
+                      )}
+                    </button>
+                  </dd>
+                </div>
+              )}
               <div className="flex justify-between gap-4 pt-3">
                 <dt className="text-slate-500 dark:text-slate-400 shrink-0">Sistema</dt>
                 <dd className="text-xs font-medium text-slate-900 dark:text-slate-100 text-right truncate">

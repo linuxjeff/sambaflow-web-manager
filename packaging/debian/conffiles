@@ -1,1 +1,2 @@
 /etc/sudoers.d/sambaguard
+/etc/avahi/services/sambaguard.service

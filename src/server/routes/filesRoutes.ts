@@ -472,8 +472,9 @@ filesRouter.get('/list', async (req: AuthedRequest, res) => {
 /**
  * Serves an allowlisted image or PDF file inline for the Web Viewer.
  */
-filesRouter.get('/preview', (req: AuthedRequest, res) => {
+filesRouter.get('/preview', async (req: AuthedRequest, res) => {
   try {
+    await sweepExpiredSharesAndDelegations().catch(() => {});
     const shareId = String(req.query.shareId || '');
     const filePath = String(req.query.filePath || '');
     if (!filePath) {
@@ -563,8 +564,9 @@ filesRouter.get('/preview', (req: AuthedRequest, res) => {
 /**
  * Downloads a single file from an authorized share or delegated item.
  */
-filesRouter.get('/download', (req: AuthedRequest, res) => {
+filesRouter.get('/download', async (req: AuthedRequest, res) => {
   try {
+    await sweepExpiredSharesAndDelegations().catch(() => {});
     const shareId = String(req.query.shareId || '');
     const filePath = String(req.query.filePath || '');
     if (!filePath) {
@@ -956,6 +958,12 @@ filesRouter.post('/upload', (req: AuthedRequest, res) => {
     }
     const relTarget = subPath ? `${subPath.replace(/\/+$/, '')}/${fileName}` : fileName;
     finalPath = resolvePathInShare(resolved.shareRoot, relTarget);
+    if (fs.existsSync(finalPath) && fs.lstatSync(finalPath).isDirectory()) {
+      res.status(409).json({
+        error: `Já existe uma pasta com o nome "${fileName}" neste diretório.`,
+      });
+      return;
+    }
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Destino de upload inválido.',
@@ -1129,6 +1137,20 @@ filesRouter.delete('/item', (req: AuthedRequest, res) => {
     }
 
     const realRoot = fs.realpathSync(resolved.shareRoot);
+    if (itemPath.includes('\0') || itemPath.includes('\\')) {
+      res.status(400).json({ error: 'Caminho inválido.' });
+      return;
+    }
+    const rawCandidate = path.resolve(realRoot, itemPath.replace(/^\/+/, ''));
+    if (rawCandidate !== realRoot && !rawCandidate.startsWith(realRoot + path.sep)) {
+      res.status(403).json({ error: 'Acesso negado: caminho fora do compartilhamento.' });
+      return;
+    }
+    if (fs.existsSync(rawCandidate) && fs.lstatSync(rawCandidate).isSymbolicLink()) {
+      res.status(403).json({ error: 'Não é permitido remover links simbólicos via Web.' });
+      return;
+    }
+
     const target = resolvePathInShare(resolved.shareRoot, itemPath);
     if (target === realRoot) {
       res.status(400).json({ error: 'Não é permitido remover a pasta raiz do compartilhamento.' });

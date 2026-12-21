@@ -1,8 +1,8 @@
 [Unit]
 Description=SambaGuard Web Administration Daemon
 Documentation=https://github.com/sambaguard/sambaguard-web
-After=network-online.target smbd.service nmbd.service
-Wants=network-online.target
+After=network-online.target avahi-daemon.service smbd.service nmbd.service
+Wants=network-online.target avahi-daemon.service
 
 [Service]
 Type=simple

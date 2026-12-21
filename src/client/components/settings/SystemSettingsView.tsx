@@ -325,18 +325,16 @@ export function SystemSettingsView({
             {settings && (
               <span
                 className={`text-xs font-medium whitespace-nowrap ${
-                  settings.avahiActive
+                  settings.mdns?.active
                     ? 'text-emerald-700 dark:text-emerald-400'
-                    : settings.avahiInstalled
-                      ? 'text-amber-700 dark:text-amber-400'
-                      : 'text-slate-500 dark:text-slate-400'
+                    : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                {settings.avahiActive
-                  ? 'Avahi mDNS ativo'
-                  : settings.avahiInstalled
-                    ? 'Avahi instalado (parado)'
-                    : 'Avahi não instalado'}
+                {settings.mdns?.active
+                  ? settings.mdns.mode === 'avahi'
+                    ? 'Ativo (Avahi)'
+                    : 'Ativo (mDNS nativo)'
+                  : 'Standby'}
               </span>
             )}
           </div>
@@ -371,8 +369,15 @@ export function SystemSettingsView({
             </div>
 
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-2.5 text-xs">
-              <div className="font-medium text-slate-700 dark:text-slate-300">
-                Endereços gerados na rede local
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
+                  Endereços gerados na rede local
+                </span>
+                {settings?.mdns?.ip && (
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    IP LAN: {settings.mdns.ip}
+                  </span>
+                )}
               </div>
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -402,9 +407,15 @@ export function SystemSettingsView({
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <span className="text-slate-500 dark:text-slate-400">Painel Web: </span>
-                  <span className="font-mono font-semibold text-slate-900 dark:text-white break-all">
+                  <a
+                    href={webUri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-mono font-semibold text-sky-700 dark:text-sky-400 hover:underline break-all"
+                  >
                     {webUri}
-                  </span>
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
                 </div>
                 <button
                   type="button"
@@ -427,10 +438,9 @@ export function SystemSettingsView({
             </div>
           </div>
 
-          {settings && !settings.avahiInstalled && (
-            <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
-              Para que o nome <span className="font-mono">{cleanPreviewHost}.local</span> responda automaticamente na rede, instale o Avahi no servidor Linux:{' '}
-              <span className="font-mono font-semibold">sudo apt install avahi-daemon</span>
+          {settings?.mdns?.detail && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300">
+              {settings.mdns.detail}
             </div>
           )}
         </section>

@@ -97,11 +97,17 @@ jobs:
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
           SECRET_BEFORE="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          grep -q '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env
+          MDNS_BEFORE="$(grep '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env)"
           apt-get install -y --reinstall --no-install-recommends ./pkg/*.deb
           SECRET_AFTER="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          MDNS_AFTER="$(grep '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env)"
           test "$SECRET_BEFORE" = "$SECRET_AFTER"
+          test "$MDNS_BEFORE" = "$MDNS_AFTER"
           test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
+          test -f /etc/avahi/services/sambaguard.service
+          bash -n /usr/lib/sambaguard-web/sambaguard-syshelper
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V
           # Smoke test HTTP do servidor em producao (GET / e /api/health)
@@ -120,6 +126,9 @@ jobs:
                 const html = await root.text();
                 if (!root.ok || !html.toLowerCase().includes("<!doctype html>")) {
                   throw new Error("GET / falhou: " + root.status);
+                }
+                if (root.headers.get("x-content-type-options") !== "nosniff") {
+                  throw new Error("Cabecalho X-Content-Type-Options ausente");
                 }
                 const health = await fetch("http://127.0.0.1:13000/api/health");
                 if (!health.ok) throw new Error("GET /api/health falhou: " + health.status);
@@ -153,11 +162,17 @@ jobs:
           test -s /etc/sambaguard/sambaguard.env
           grep -q '^SESSION_SECRET=.\+' /etc/sambaguard/sambaguard.env
           SECRET_BEFORE="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          grep -q '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env
+          MDNS_BEFORE="$(grep '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env)"
           apt-get install -y --reinstall --no-install-recommends ./pkg/*.deb
           SECRET_AFTER="$(grep '^SESSION_SECRET=' /etc/sambaguard/sambaguard.env)"
+          MDNS_AFTER="$(grep '^APP_MDNS_HOSTNAME=' /etc/sambaguard/sambaguard.env)"
           test "$SECRET_BEFORE" = "$SECRET_AFTER"
+          test "$MDNS_BEFORE" = "$MDNS_AFTER"
           test -f /usr/lib/systemd/system/sambaguard-web.service
           test -f /etc/sudoers.d/sambaguard
+          test -f /etc/avahi/services/sambaguard.service
+          bash -n /usr/lib/sambaguard-web/sambaguard-syshelper
           node --check /opt/sambaguard-web/dist/server.mjs
           smbd -V
           # Smoke test HTTP do servidor em producao (GET / e /api/health)
@@ -176,6 +191,9 @@ jobs:
                 const html = await root.text();
                 if (!root.ok || !html.toLowerCase().includes("<!doctype html>")) {
                   throw new Error("GET / falhou: " + root.status);
+                }
+                if (root.headers.get("x-content-type-options") !== "nosniff") {
+                  throw new Error("Cabecalho X-Content-Type-Options ausente");
                 }
                 const health = await fetch("http://127.0.0.1:13000/api/health");
                 if (!health.ok) throw new Error("GET /api/health falhou: " + health.status);

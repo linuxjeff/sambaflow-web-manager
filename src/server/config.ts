@@ -15,6 +15,7 @@ export interface ServerConfig {
   sessionSecret: string;
   adminUsernameEnv: string;
   adminPasswordEnv: string;
+  mdnsHostnameEnv: string;
 }
 
 function canUseSystemSamba(smbConfPath: string): boolean {
@@ -97,6 +98,7 @@ export function loadConfig(): ServerConfig {
     sessionSecret,
     adminUsernameEnv: (process.env.ADMIN_USERNAME || 'admin').trim(),
     adminPasswordEnv: (process.env.ADMIN_PASSWORD || '').trim(),
+    mdnsHostnameEnv: (process.env.APP_MDNS_HOSTNAME || '').trim(),
   };
 }
 

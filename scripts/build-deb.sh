@@ -20,6 +20,7 @@ mkdir -p \
   "$STAGE_DIR/opt/sambaguard-web/dist" \
   "$STAGE_DIR/usr/lib/sambaguard-web" \
   "$STAGE_DIR/usr/lib/systemd/system" \
+  "$STAGE_DIR/etc/avahi/services" \
   "$STAGE_DIR/etc/sambaguard" \
   "$STAGE_DIR/etc/sudoers.d" \
   "$STAGE_DIR/usr/share/sambaguard-web" \
@@ -55,6 +56,8 @@ install -m 0644 "$ROOT_DIR/packaging/systemd/sambaguard-web.service" \
   "$STAGE_DIR/usr/lib/systemd/system/sambaguard-web.service"
 install -m 0440 "$ROOT_DIR/packaging/sudoers/sambaguard" \
   "$STAGE_DIR/etc/sudoers.d/sambaguard"
+install -m 0644 "$ROOT_DIR/packaging/avahi/sambaguard.service" \
+  "$STAGE_DIR/etc/avahi/services/sambaguard.service"
 install -m 0644 "$ROOT_DIR/packaging/env/sambaguard.env.default" \
   "$STAGE_DIR/usr/share/sambaguard-web/sambaguard.env.default"
 

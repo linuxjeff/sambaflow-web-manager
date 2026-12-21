@@ -202,7 +202,7 @@ export function useLiveLogStream(token: string | null, enabled: boolean) {
       ws.onclose = (ev) => {
         if (heartbeatTimer) window.clearInterval(heartbeatTimer);
         if (closed) return;
-        if (ev.code === 4003) {
+        if (ev.code === 4001 || ev.code === 4003) {
           setStatus('denied');
           return;
         }

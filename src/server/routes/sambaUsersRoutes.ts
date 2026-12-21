@@ -7,7 +7,12 @@ import {
   validatePasswordStrength,
 } from '../auth/password.ts';
 import { type AuthedRequest, requireAuth, requirePermission, revokeSessionsForUser } from '../auth/session.ts';
+import { clearTwoFactorTransientStateForUser } from '../auth/totp.ts';
 import { stateStore } from '../db/store.ts';
+import {
+  cleanupDelegatedFileStaging,
+  getEffectiveSmbShares,
+} from '../samba/delegationManager.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import {
   deleteOsSambaUser,
@@ -35,7 +40,7 @@ function setsEqual(a: string[], b: string[]): boolean {
 function trySyncSmbConf(actorUsername?: string): string | null {
   try {
     const next = stateStore.get();
-    writeSmbConf(next.globalConfig, next.shares);
+    writeSmbConf(next.globalConfig, getEffectiveSmbShares(next));
     return null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Falha ao sincronizar smb.conf.';
@@ -113,12 +118,25 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
   const webAccessUsernames = state.panelUsers
     .filter((u) => u.active)
     .map((u) => u.username.toLowerCase());
+  const twoFactorStatusByUsername: Record<
+    string,
+    { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }
+  > = {};
+  for (const pu of state.panelUsers) {
+    twoFactorStatusByUsername[pu.username.toLowerCase()] = {
+      enabled: Boolean(pu.twoFactorEnabled && pu.twoFactorSecret),
+      enabledAt: pu.twoFactorEnabled && pu.twoFactorSecret ? pu.twoFactorEnabledAt ?? null : null,
+      panelUserId: pu.id,
+      isAdminProfile: pu.profileId !== 'profile-web-files',
+    };
+  }
 
   res.json({
     users: state.sambaUsers,
     groups: state.sambaGroups,
     shares: state.shares,
     webAccessUsernames,
+    twoFactorStatusByUsername,
   });
 });
 
@@ -438,6 +456,7 @@ sambaUsersRouter.put('/users/:id', requirePermission('users:write'), async (req:
   });
 
   if (revokedPanelUserId) {
+    clearTwoFactorTransientStateForUser(revokedPanelUserId);
     revokeSessionsForUser(revokedPanelUserId);
   }
 
@@ -502,6 +521,8 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (r
   }
 
   let removedWebUserId: string | null = null;
+  const affectedDelegatedFileIds: string[] = [];
+  const closeDelegatedShareNames: string[] = [];
   stateStore.update((draft) => {
     draft.sambaUsers = draft.sambaUsers.filter((u) => u.id !== id);
     for (const grp of draft.sambaGroups) {
@@ -512,6 +533,18 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (r
       share.writeList = share.writeList.filter((u) => u !== existing.username);
       share.readList = share.readList.filter((u) => u !== existing.username);
       share.adminUsers = share.adminUsers.filter((u) => u !== existing.username);
+    }
+    for (const grant of draft.delegatedShares ?? []) {
+      if (
+        grant.active &&
+        (grant.ownerUsername === existing.username || grant.targetUsername === existing.username)
+      ) {
+        grant.active = false;
+        closeDelegatedShareNames.push(grant.sambaShareName);
+        if (grant.itemType === 'file') {
+          affectedDelegatedFileIds.push(grant.id);
+        }
+      }
     }
     const linkedWebUser = draft.panelUsers.find(
       (u) =>
@@ -524,7 +557,12 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (r
     }
   });
 
+  for (const grantId of affectedDelegatedFileIds) {
+    cleanupDelegatedFileStaging(grantId);
+  }
+
   if (removedWebUserId) {
+    clearTwoFactorTransientStateForUser(removedWebUserId);
     revokeSessionsForUser(removedWebUserId);
   }
 
@@ -535,7 +573,10 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (r
   const smbConfWarn = trySyncSmbConf(req.user?.username);
   if (smbConfWarn) warnings.push(smbConfWarn);
 
-  const reloadRes = await reloadSmbdService(req.user?.username);
+  const reloadRes = await reloadSmbdService(
+    req.user?.username,
+    closeDelegatedShareNames.length > 0 ? closeDelegatedShareNames : undefined
+  );
   if (reloadRes.warning) warnings.push(reloadRes.warning);
 
   logEngine.record({
@@ -547,6 +588,62 @@ sambaUsersRouter.delete('/users/:id', requirePermission('users:write'), async (r
   });
 
   res.json({ ok: true, warning: warnings.length > 0 ? warnings.join(' ') : undefined });
+});
+
+sambaUsersRouter.post('/users/:id/reset-2fa', requirePermission('users:write'), (req: AuthedRequest, res) => {
+  const { id } = req.params;
+  const state = stateStore.get();
+  const existing = state.sambaUsers.find((u) => u.id === id);
+  if (!existing) {
+    res.status(404).json({ error: 'Usuário Samba não encontrado.' });
+    return;
+  }
+
+  const linkedPanel = state.panelUsers.find(
+    (u) => u.username.toLowerCase() === existing.username.toLowerCase()
+  );
+  if (!linkedPanel) {
+    res.status(404).json({ error: 'Este usuário não possui conta de acesso Web vinculada.' });
+    return;
+  }
+
+  const callerCanManageRbac = Boolean(req.user?.effectivePermissions.includes('rbac:manage'));
+  if (linkedPanel.profileId !== 'profile-web-files' && !callerCanManageRbac) {
+    res.status(403).json({
+      error: 'Apenas administradores com permissão RBAC podem resetar o 2FA de contas administrativas.',
+    });
+    return;
+  }
+
+  if (!linkedPanel.twoFactorEnabled && !linkedPanel.twoFactorSecret) {
+    res.status(400).json({ error: 'Este usuário não possui autenticação em dois fatores ativa.' });
+    return;
+  }
+
+  stateStore.update((draft) => {
+    const target = draft.panelUsers.find((u) => u.id === linkedPanel.id);
+    if (!target) return;
+    target.twoFactorEnabled = false;
+    target.twoFactorSecret = null;
+    target.twoFactorEnabledAt = null;
+    target.twoFactorRecoveryCodeHashes = [];
+    target.twoFactorLastUsedStep = null;
+    target.twoFactorPromptSnoozedUntil = null;
+  });
+
+  clearTwoFactorTransientStateForUser(linkedPanel.id);
+  revokeSessionsForUser(linkedPanel.id);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: req.user?.username,
+    clientIp: req.ip,
+    action: 'samba_user.2fa_reset',
+    message: `2FA da conta "${linkedPanel.username}" resetado por "${req.user?.username}". Todas as sessões anteriores foram invalidadas.`,
+  });
+
+  res.json({ ok: true, selfReset: req.user?.id === linkedPanel.id });
 });
 
 sambaUsersRouter.post('/groups', requirePermission('users:write'), async (req: AuthedRequest, res) => {

@@ -4,6 +4,7 @@ import type { ConnectionGuideInfo, SystemSettings } from '../../shared/types.ts'
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
+import { mdnsService } from '../network/mdnsService.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import {
   applyOsSystemSettings,
@@ -65,10 +66,15 @@ async function buildSystemSettingsResponse(): Promise<SystemSettings> {
     restartRequired: runtime.protocol !== targetProtocol || runtime.port !== targetPort,
     avahiInstalled: avahi.installed,
     avahiActive: avahi.active,
+    mdns: mdnsService.getStatus(),
     mode: serverConfig.mode,
     updatedAt: state.systemSettings.updatedAt,
   };
 }
+
+logsAndSystemRouter.get('/system/mdns', (_req, res) => {
+  res.json({ mdns: mdnsService.getStatus() });
+});
 
 logsAndSystemRouter.get('/system/overview', async (_req, res) => {
   try {
@@ -195,6 +201,14 @@ logsAndSystemRouter.put(
       tlsInfo.enabled,
       req.user?.username
     );
+
+    try {
+      await mdnsService.reconfigure({
+        hostname: `${mdnsCheck.value}.local`,
+      });
+    } catch {
+      // Keep running even if mDNS transport cannot rebind in restricted env
+    }
 
     logEngine.record({
       source: 'systemd',

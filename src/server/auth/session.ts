@@ -67,6 +67,15 @@ export function revokeSessionsForUser(userId: string): void {
   }
 }
 
+export function revokeOtherSessionsForUser(userId: string, keepRawToken?: string): void {
+  const keepTokenId = keepRawToken ? verifyTokenFormat(keepRawToken) : null;
+  for (const [id, session] of activeSessions.entries()) {
+    if (session.userId === userId && id !== keepTokenId) {
+      activeSessions.delete(id);
+    }
+  }
+}
+
 export function getActiveSessionCount(): number {
   const now = Date.now();
   let count = 0;
@@ -116,6 +125,10 @@ export function authenticateToken(rawToken: string | undefined): AuthenticatedUs
       passwordExpired: false,
       passwordDaysRemaining: null,
       passwordChangeRequired: false,
+      twoFactorEnabled: false,
+      twoFactorEnabledAt: null,
+      twoFactorRecoveryCodesRemaining: 0,
+      twoFactorPromptSnoozedUntil: null,
     };
   }
 

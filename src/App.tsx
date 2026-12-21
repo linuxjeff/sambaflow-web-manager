@@ -50,10 +50,16 @@ function WorkspaceApp() {
   }, [darkMode]);
 
   useEffect(() => {
-    if (user && !isOperatorOrAdmin && hasPermission('files:access')) {
-      setSection('files');
+    if (!user) {
+      setSection('overview');
+      setPrefillSharePath(null);
+      setOpenFileShareId(null);
+      return;
     }
-  }, [user, isOperatorOrAdmin, hasPermission]);
+    setPrefillSharePath(null);
+    setOpenFileShareId(null);
+    setSection(isOperatorOrAdmin ? 'overview' : hasPermission('files:access') ? 'files' : 'help');
+  }, [user?.id, isOperatorOrAdmin]);
 
   if (loading) {
     return (
@@ -81,12 +87,39 @@ function WorkspaceApp() {
     setSection('files');
   };
 
-  const effectiveSection: NavSection =
-    !isOperatorOrAdmin && hasPermission('files:access')
-      ? section === 'help'
-        ? 'help'
-        : 'files'
-      : section;
+  const canAccessSection = (target: NavSection): boolean => {
+    switch (target) {
+      case 'overview':
+        return isOperatorOrAdmin;
+      case 'files':
+        return hasPermission('files:access');
+      case 'shares':
+        return hasPermission('shares:read');
+      case 'directories':
+        return hasPermission('directories:browse');
+      case 'samba-users':
+        return hasPermission('users:read');
+      case 'logs':
+        return hasPermission('logs:read');
+      case 'rbac':
+        return hasPermission('rbac:manage');
+      case 'tls':
+      case 'system-settings':
+        return hasPermission('service:control');
+      case 'help':
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  const fallbackSection: NavSection = isOperatorOrAdmin
+    ? 'overview'
+    : hasPermission('files:access')
+      ? 'files'
+      : 'help';
+
+  const effectiveSection: NavSection = canAccessSection(section) ? section : fallbackSection;
 
   return (
     <AppShell

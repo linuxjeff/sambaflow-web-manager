@@ -109,11 +109,15 @@ directoriesRouter.put(
       const owner = String(req.body?.owner || 'root');
       const group = String(req.body?.group || 'sambashare');
 
-      const result = await updateDirectoryPermissions(targetPath, {
-        modeOctal,
-        owner,
-        group,
-      });
+      const result = await updateDirectoryPermissions(
+        targetPath,
+        {
+          modeOctal,
+          owner,
+          group,
+        },
+        req.user?.username
+      );
 
       logEngine.record({
         source: 'audit',

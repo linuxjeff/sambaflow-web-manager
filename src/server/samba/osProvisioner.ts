@@ -258,6 +258,37 @@ export async function syncOsShareDirectory(
   }
 }
 
+export async function applyOsDirectoryPermissions(
+  targetPath: string,
+  modeOctal: string,
+  owner: string,
+  group: string,
+  actor?: string
+): Promise<ProvisionResult> {
+  if (serverConfig.mode !== 'system') return { ok: true };
+  if (!/^[0-7]{4}$/.test(modeOctal)) {
+    return { ok: false, warning: `Modo octal inválido: ${modeOctal}` };
+  }
+  if (!UNIX_NAME_RE.test(owner) || !UNIX_NAME_RE.test(group)) {
+    return { ok: false, warning: `Proprietário ou grupo POSIX inválido: ${owner}:${group}` };
+  }
+
+  try {
+    await runSysHelper(['chmod-chown', targetPath, modeOctal, owner, group]);
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro desconhecido';
+    return {
+      ok: false,
+      warning: recordProvisionWarning(
+        'os.directory_chmod_warning',
+        actor,
+        `Não foi possível aplicar permissões POSIX (${modeOctal}, ${owner}:${group}) em ${targetPath}: ${msg}`
+      ),
+    };
+  }
+}
+
 export async function reloadSmbdService(
   actor?: string,
   closeShareNames?: string[]
