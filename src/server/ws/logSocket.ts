@@ -15,6 +15,25 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const clients = new Map<WebSocket, ClientMeta>();
 
+  const isAllowedWsOrigin = (request: http.IncomingMessage): boolean => {
+    const originHeader = request.headers.origin;
+    if (!originHeader) return true; // Non-browser clients (e.g. CLI/tests)
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const forwardedHost = String(request.headers['x-forwarded-host'] || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const directHost = String(request.headers.host || '').trim().toLowerCase();
+      return Boolean(
+        (forwardedHost && originHost === forwardedHost) ||
+          (directHost && originHost === directHost)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const onUpgrade = (
     request: http.IncomingMessage,
     socket: import('node:stream').Duplex,
@@ -22,6 +41,11 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
   ) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
     if (pathname !== '/ws/logs') return;
+    if (!isAllowedWsOrigin(request)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });

@@ -70,10 +70,12 @@ export async function apiDownloadText(
 
 export async function apiFetchBlob(
   path: string,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<{ blob: Blob; contentType: string }> {
   const res = await fetch(path, {
     headers: { Authorization: `Bearer ${token}` },
+    signal,
   });
   if (!res.ok) {
     let message = `Não foi possível abrir o arquivo (HTTP ${res.status})`;

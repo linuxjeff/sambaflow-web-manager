@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Download,
   Pause,
   Play,
@@ -37,22 +38,25 @@ export function LogsView() {
   const [levelFilter, setLevelFilter] = useState<'all' | LogLevel>('all');
   const [search, setSearch] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [exportError, setExportError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const filtered = entries.filter((entry) => {
-    if (sourceFilter !== 'all' && entry.source !== sourceFilter) return false;
-    if (levelFilter !== 'all' && entry.level !== levelFilter) return false;
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      return (
-        entry.message.toLowerCase().includes(q) ||
-        entry.action.toLowerCase().includes(q) ||
-        (entry.username && entry.username.toLowerCase().includes(q)) ||
-        (entry.share && entry.share.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (sourceFilter !== 'all' && entry.source !== sourceFilter) return false;
+      if (levelFilter !== 'all' && entry.level !== levelFilter) return false;
+      if (q) {
+        return (
+          entry.message.toLowerCase().includes(q) ||
+          entry.action.toLowerCase().includes(q) ||
+          (entry.username && entry.username.toLowerCase().includes(q)) ||
+          (entry.share && entry.share.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    });
+  }, [entries, sourceFilter, levelFilter, search]);
 
   useEffect(() => {
     if (autoScroll && !paused) {
@@ -62,11 +66,33 @@ export function LogsView() {
 
   const handleExport = async () => {
     if (!token) return;
-    await apiDownloadText('/api/logs/export', token, 'sambaguard-logs.log');
+    setExportError(null);
+    try {
+      await apiDownloadText('/api/logs/export', token, 'sambaguard-logs.log');
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'Não foi possível exportar o arquivo de logs.'
+      );
+    }
   };
 
   return (
     <div className="space-y-4">
+      {exportError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{exportError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="underline underline-offset-2 font-medium shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
       {/* Live WebSocket toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-3.5">
         <div className="flex items-center gap-3 text-xs">

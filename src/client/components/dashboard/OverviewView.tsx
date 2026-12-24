@@ -65,11 +65,15 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
     if (!token) return;
     setLoading(true);
     try {
-      const ov = await apiRequest<SystemOverview>('/api/system/overview', { token });
+      const canReadLogs = hasPermission('logs:read');
+      const [ov, logsRes] = await Promise.all([
+        apiRequest<SystemOverview>('/api/system/overview', { token }),
+        canReadLogs
+          ? apiRequest<{ entries: LogEntry[] }>('/api/logs?limit=8', { token })
+          : Promise.resolve<{ entries: LogEntry[] } | null>(null),
+      ]);
       setOverview(ov);
-
-      if (hasPermission('logs:read')) {
-        const logsRes = await apiRequest<{ entries: LogEntry[] }>('/api/logs?limit=8', { token });
+      if (logsRes) {
         setRecentLogs(logsRes.entries.slice().reverse());
       }
     } catch (err) {
@@ -158,8 +162,9 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <button
             type="button"
-            onClick={() => onNavigate('shares')}
-            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 transition-colors"
+            disabled={!hasPermission('shares:read')}
+            onClick={() => hasPermission('shares:read') && onNavigate('shares')}
+            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Compartilhamentos SMB
@@ -177,8 +182,9 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
 
           <button
             type="button"
-            onClick={() => onNavigate('samba-users')}
-            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 transition-colors"
+            disabled={!hasPermission('users:read')}
+            onClick={() => hasPermission('users:read') && onNavigate('samba-users')}
+            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Contas Samba (pdbedit)
@@ -188,15 +194,17 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
                 {overview?.counts.sambaUsers ?? 0}
               </span>
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                {overview?.counts.sambaGroups ?? 0} grupos POSIX
+                {overview?.counts.sambaGroups ?? 0}{' '}
+                {(overview?.counts.sambaGroups ?? 0) === 1 ? 'grupo POSIX' : 'grupos POSIX'}
               </span>
             </div>
           </button>
 
           <button
             type="button"
-            onClick={() => onNavigate('rbac')}
-            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 transition-colors"
+            disabled={!hasPermission('rbac:manage')}
+            onClick={() => hasPermission('rbac:manage') && onNavigate('rbac')}
+            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Operadores do Painel
@@ -206,15 +214,17 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
                 {overview?.counts.panelUsers ?? 0}
               </span>
               <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                {overview?.counts.activeSessions ?? 1} sessão ativa
+                {overview?.counts.activeSessions ?? 1}{' '}
+                {(overview?.counts.activeSessions ?? 1) === 1 ? 'sessão ativa' : 'sessões ativas'}
               </span>
             </div>
           </button>
 
           <button
             type="button"
-            onClick={() => onNavigate('system-settings')}
-            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 transition-colors"
+            disabled={!canControlService}
+            onClick={() => canControlService && onNavigate('system-settings')}
+            className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
               Uptime do Host Linux

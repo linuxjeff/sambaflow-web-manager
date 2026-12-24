@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   AlertTriangle,
   Check,
@@ -102,6 +101,7 @@ export function TwoFactorModal({ onClose }: { onClose: () => void }) {
         token,
       });
       setSetupData(res);
+      const QRCode = (await import('qrcode')).default;
       const dataUrl = await QRCode.toDataURL(res.otpauthUri, {
         width: 220,
         margin: 2,

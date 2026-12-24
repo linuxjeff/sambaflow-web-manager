@@ -130,6 +130,11 @@ class SambaLogEngine extends EventEmitter {
     }
   }
 
+  private sanitizeField(value: string | undefined, maxLen: number): string | undefined {
+    if (value === undefined) return undefined;
+    return value.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, maxLen);
+  }
+
   public record(input: {
     source: LogSource;
     level: LogLevel;
@@ -144,11 +149,11 @@ class SambaLogEngine extends EventEmitter {
       timestamp: new Date().toISOString(),
       source: input.source,
       level: input.level,
-      action: input.action,
-      message: input.message,
-      username: input.username,
-      clientIp: input.clientIp,
-      share: input.share,
+      action: this.sanitizeField(input.action, 80) || 'event',
+      message: this.sanitizeField(input.message, 600) || '',
+      username: this.sanitizeField(input.username, 64),
+      clientIp: this.sanitizeField(input.clientIp, 64),
+      share: this.sanitizeField(input.share, 64),
     };
 
     this.entries.push(entry);

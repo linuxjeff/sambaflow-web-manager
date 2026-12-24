@@ -460,6 +460,7 @@ rbacRouter.put('/users/:id', requirePermission('rbac:manage'), async (req: Authe
   });
 
   if (!active || newPassword.length > 0) {
+    clearTwoFactorTransientStateForUser(id);
     revokeSessionsForUser(id);
   }
 
@@ -509,6 +510,7 @@ rbacRouter.delete('/users/:id', requirePermission('rbac:manage'), (req: AuthedRe
   stateStore.update((draft) => {
     draft.panelUsers = draft.panelUsers.filter((u) => u.id !== id);
   });
+  clearTwoFactorTransientStateForUser(id);
   revokeSessionsForUser(id);
 
   logEngine.record({

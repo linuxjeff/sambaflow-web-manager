@@ -92,6 +92,11 @@ async function bootstrap(): Promise<void> {
     next();
   });
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   // Healthcheck for systemd / Debian postinst verification
   app.get('/api/health', (_req, res) => {
     const runtime = getRuntimeListenerState();
@@ -159,7 +164,18 @@ async function bootstrap(): Promise<void> {
       next();
     });
 
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
 
     // Express 4 & 5 compatible SPA fallback for GET/HEAD navigation routes
     app.use((req, res, next) => {
@@ -171,6 +187,7 @@ async function bootstrap(): Promise<void> {
         res.status(500).send('Frontend build (dist/index.html) não encontrado.');
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(indexHtmlPath);
     });
   }

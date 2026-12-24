@@ -172,10 +172,13 @@ function createInitialState(_shareRoot: string): PersistedState {
   };
 }
 
+const DISK_STAT_THROTTLE_MS = 2_000;
+
 class StateStore {
   private filePath: string;
   private state: PersistedState;
   private lastMtimeMs = 0;
+  private lastStatCheckMs = 0;
 
   constructor() {
     this.filePath = path.join(serverConfig.dataDir, 'state.json');
@@ -341,6 +344,7 @@ class StateStore {
   private refreshMtime(): void {
     try {
       this.lastMtimeMs = fs.statSync(this.filePath).mtimeMs;
+      this.lastStatCheckMs = Date.now();
     } catch {
       // Ignore stat error
     }
@@ -355,6 +359,11 @@ class StateStore {
   }
 
   public get(): PersistedState {
+    const now = Date.now();
+    if (now - this.lastStatCheckMs < DISK_STAT_THROTTLE_MS) {
+      return this.state;
+    }
+    this.lastStatCheckMs = now;
     try {
       if (fs.existsSync(this.filePath)) {
         const stat = fs.statSync(this.filePath);

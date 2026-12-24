@@ -62,6 +62,7 @@ export function FilePreviewModal({
 
     let active = true;
     let createdUrl: string | null = null;
+    const controller = new AbortController();
 
     const loadPreview = async () => {
       try {
@@ -69,12 +70,16 @@ export function FilePreviewModal({
           shareId,
           filePath: entry.relativePath,
         });
-        const { blob } = await apiFetchBlob(`/api/files/preview?${params.toString()}`, token);
+        const { blob } = await apiFetchBlob(
+          `/api/files/preview?${params.toString()}`,
+          token,
+          controller.signal
+        );
         if (!active) return;
         createdUrl = URL.createObjectURL(blob);
         setObjectUrl(createdUrl);
       } catch (err) {
-        if (!active) return;
+        if (!active || (err instanceof DOMException && err.name === 'AbortError')) return;
         setObjectUrl(null);
         setError(
           err instanceof Error ? err.message : 'Não foi possível carregar a visualização do arquivo.'
@@ -88,6 +93,7 @@ export function FilePreviewModal({
 
     return () => {
       active = false;
+      controller.abort();
       if (createdUrl) {
         URL.revokeObjectURL(createdUrl);
       }

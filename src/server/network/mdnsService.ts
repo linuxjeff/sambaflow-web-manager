@@ -474,6 +474,8 @@ export class MdnsService {
   private started = false;
   private stopping = false;
   private refreshInFlight: Promise<void> | null = null;
+  private lastMulticastReplyAt = 0;
+  private unicastReplyByIp = new Map<string, number>();
 
   private readonly detectAvahiFn: () => AvahiRuntimeDetection;
   private readonly detectLanIpv4Fn: () => DetectedLanIpv4 | null;
@@ -797,6 +799,13 @@ export class MdnsService {
         }
       });
 
+      // Prebuild authoritative A-record packet once per (hostname, ip) binding
+      const cachedResponseBuf = buildMdnsAResponsePacket(
+        hostname,
+        ip,
+        DEFAULT_MDNS_TTL_SECONDS
+      );
+
       socket.on('message', (msg, rinfo) => {
         try {
           if (this.stopping || !this.ip) return;
@@ -821,15 +830,23 @@ export class MdnsService {
 
           if (!matched) return;
 
-          const responseBuf = buildMdnsAResponsePacket(
-            this.hostname,
-            this.ip,
-            DEFAULT_MDNS_TTL_SECONDS
-          );
+          const now = Date.now();
+          if (preferUnicast) {
+            const lastForIp = this.unicastReplyByIp.get(rinfo.address) ?? 0;
+            if (now - lastForIp < 100) return;
+            if (this.unicastReplyByIp.size >= 256) {
+              this.unicastReplyByIp.clear();
+            }
+            this.unicastReplyByIp.set(rinfo.address, now);
+          } else {
+            if (now - this.lastMulticastReplyAt < 150) return;
+            this.lastMulticastReplyAt = now;
+          }
+
           const destPort = preferUnicast ? rinfo.port : MDNS_PORT;
           const destAddr = preferUnicast ? rinfo.address : MDNS_MULTICAST_ADDR;
 
-          socket.send(responseBuf, destPort, destAddr, () => {
+          socket.send(cachedResponseBuf, destPort, destAddr, () => {
             // Best-effort UDP response
           });
         } catch {
@@ -850,12 +867,7 @@ export class MdnsService {
             this.detail = `Respondendo mDNS nativo (UDP 5353) para ${hostname} → ${ip} (${this.iface || 'LAN'}).`;
 
             // Send unsolicited initial A-record announcement
-            const announceBuf = buildMdnsAResponsePacket(
-              hostname,
-              ip,
-              DEFAULT_MDNS_TTL_SECONDS
-            );
-            socket.send(announceBuf, MDNS_PORT, MDNS_MULTICAST_ADDR, () => {
+            socket.send(cachedResponseBuf, MDNS_PORT, MDNS_MULTICAST_ADDR, () => {
               // Best-effort initial announcement
             });
 

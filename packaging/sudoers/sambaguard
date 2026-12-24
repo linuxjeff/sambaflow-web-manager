@@ -11,6 +11,4 @@ sambaguard ALL=(root) NOPASSWD: \
   /usr/bin/systemctl start nmbd, \
   /usr/bin/systemctl stop nmbd, \
   /usr/bin/testparm -s /etc/samba/smb.conf, \
-  /usr/bin/pdbedit, \
-  /usr/bin/smbpasswd, \
   /usr/lib/sambaguard-web/sambaguard-syshelper *

@@ -283,13 +283,14 @@ authRouter.post('/login', (req, res) => {
       reason = 'senha incorreta';
     }
 
+    const safeLoggedUsername = username.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').slice(0, 64);
     logEngine.record({
       source: 'panel',
       level: 'warn',
-      username,
+      username: safeLoggedUsername,
       clientIp: req.ip,
       action: 'auth.login_failed',
-      message: `Tentativa de autenticação recusada para usuário "${username}" (${reason}).`,
+      message: `Tentativa de autenticação recusada para usuário "${safeLoggedUsername}" (${reason}).`,
     });
     res.status(401).json({ error: 'Credenciais inválidas ou conta desativada.' });
     return;
@@ -509,6 +510,19 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, async (req: 
     return;
   }
 
+  const pwdRate = checkSlidingRateLimit(
+    `change-pwd:${req.user.id}`,
+    LOGIN_USER_MAX_ATTEMPTS,
+    LOGIN_RATE_WINDOW_MS
+  );
+  if (!pwdRate.allowed) {
+    res.setHeader('Retry-After', String(pwdRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de alteração de senha. Aguarde ${pwdRate.retryAfterSeconds}s e tente novamente.`,
+    });
+    return;
+  }
+
   const currentPassword = String(req.body?.currentPassword || '');
   const newPassword = String(req.body?.newPassword || '');
 
@@ -557,6 +571,7 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, async (req: 
     if (smbRes.warning) warning = smbRes.warning;
   }
 
+  clearTwoFactorTransientStateForUser(stored.id);
   revokeSessionsForUser(stored.id);
   const newToken = createSession(stored.id, false);
   const refreshed = stateStore.get();

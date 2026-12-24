@@ -755,7 +755,23 @@ filesRouter.post('/delegations', async (req: AuthedRequest, res) => {
       itemType = 'share';
     }
 
+    const isLexicallyInside = (candidate: string): boolean => {
+      const normalizedRoot = shareRoot.endsWith(path.sep) ? shareRoot : `${shareRoot}${path.sep}`;
+      return candidate.startsWith(normalizedRoot);
+    };
+
     if (itemType === 'folder') {
+      const candidatePath = path.resolve(shareRoot, normalizedSubPath);
+      if (isLexicallyInside(candidatePath)) {
+        try {
+          if (fs.lstatSync(candidatePath).isSymbolicLink()) {
+            res.status(403).json({ error: 'Compartilhamento de links simbólicos não é permitido.' });
+            return;
+          }
+        } catch {
+          // Non-existent path will be handled below
+        }
+      }
       resolvedTargetPath = resolvePathInShare(shareRoot, normalizedSubPath);
       if (!fs.existsSync(resolvedTargetPath) || !fs.lstatSync(resolvedTargetPath).isDirectory()) {
         res.status(404).json({ error: 'Subpasta selecionada não encontrada.' });
@@ -768,6 +784,17 @@ filesRouter.post('/delegations', async (req: AuthedRequest, res) => {
       if (!normalizedSubPath) {
         res.status(400).json({ error: 'Informe o caminho do arquivo a compartilhar.' });
         return;
+      }
+      const candidatePath = path.resolve(shareRoot, normalizedSubPath);
+      if (isLexicallyInside(candidatePath)) {
+        try {
+          if (fs.lstatSync(candidatePath).isSymbolicLink()) {
+            res.status(403).json({ error: 'Compartilhamento de links simbólicos não é permitido.' });
+            return;
+          }
+        } catch {
+          // Non-existent path will be handled below
+        }
       }
       resolvedTargetPath = resolvePathInShare(shareRoot, normalizedSubPath);
       if (!fs.existsSync(resolvedTargetPath) || !fs.lstatSync(resolvedTargetPath).isFile()) {

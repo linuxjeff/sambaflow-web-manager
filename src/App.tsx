@@ -1,18 +1,50 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { AuthProvider, useAuth } from './client/context/AuthContext';
 import { LoginView } from './client/components/auth/LoginView';
 import { ForcePasswordChangeView } from './client/components/auth/ForcePasswordChangeView';
 import { AppShell } from './client/components/layout/AppShell';
-import { OverviewView, type NavSection } from './client/components/dashboard/OverviewView';
-import { WebFilesView } from './client/components/files/WebFilesView';
-import { SharesView } from './client/components/shares/SharesView';
-import { DirectoriesView } from './client/components/directories/DirectoriesView';
-import { SambaUsersView } from './client/components/users/SambaUsersView';
-import { LogsView } from './client/components/logs/LogsView';
-import { AccessControlView } from './client/components/rbac/AccessControlView';
-import { SystemSettingsView } from './client/components/settings/SystemSettingsView';
-import { TlsCertificateView } from './client/components/tls/TlsCertificateView';
-import { ConnectionHelpView } from './client/components/help/ConnectionHelpView';
+import type { NavSection } from './client/components/dashboard/OverviewView';
+
+const OverviewView = lazy(() =>
+  import('./client/components/dashboard/OverviewView').then((m) => ({ default: m.OverviewView }))
+);
+const WebFilesView = lazy(() =>
+  import('./client/components/files/WebFilesView').then((m) => ({ default: m.WebFilesView }))
+);
+const SharesView = lazy(() =>
+  import('./client/components/shares/SharesView').then((m) => ({ default: m.SharesView }))
+);
+const DirectoriesView = lazy(() =>
+  import('./client/components/directories/DirectoriesView').then((m) => ({
+    default: m.DirectoriesView,
+  }))
+);
+const SambaUsersView = lazy(() =>
+  import('./client/components/users/SambaUsersView').then((m) => ({ default: m.SambaUsersView }))
+);
+const LogsView = lazy(() =>
+  import('./client/components/logs/LogsView').then((m) => ({ default: m.LogsView }))
+);
+const AccessControlView = lazy(() =>
+  import('./client/components/rbac/AccessControlView').then((m) => ({
+    default: m.AccessControlView,
+  }))
+);
+const SystemSettingsView = lazy(() =>
+  import('./client/components/settings/SystemSettingsView').then((m) => ({
+    default: m.SystemSettingsView,
+  }))
+);
+const TlsCertificateView = lazy(() =>
+  import('./client/components/tls/TlsCertificateView').then((m) => ({
+    default: m.TlsCertificateView,
+  }))
+);
+const ConnectionHelpView = lazy(() =>
+  import('./client/components/help/ConnectionHelpView').then((m) => ({
+    default: m.ConnectionHelpView,
+  }))
+);
 
 const THEME_STORAGE_KEY = 'sambaguard_theme';
 
@@ -128,39 +160,47 @@ function WorkspaceApp() {
       darkMode={darkMode}
       onToggleTheme={toggleTheme}
     >
-      {effectiveSection === 'overview' && isOperatorOrAdmin && (
-        <OverviewView onNavigate={setSection} />
-      )}
-      {effectiveSection === 'files' && hasPermission('files:access') && (
-        <WebFilesView initialShareId={openFileShareId} />
-      )}
-      {effectiveSection === 'shares' && hasPermission('shares:read') && (
-        <SharesView
-          prefillPath={prefillSharePath}
-          onClearPrefill={() => setPrefillSharePath(null)}
-          onOpenShareFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
-        />
-      )}
-      {effectiveSection === 'directories' && hasPermission('directories:browse') && (
-        <DirectoriesView onShareDirectory={handleShareDirectory} />
-      )}
-      {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
-      {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
-      {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
-      {effectiveSection === 'tls' && hasPermission('service:control') && (
-        <TlsCertificateView onOpenSettings={() => setSection('system-settings')} />
-      )}
-      {effectiveSection === 'system-settings' && hasPermission('service:control') && (
-        <SystemSettingsView
-          onOpenHelp={() => setSection('help')}
-          onOpenTls={() => setSection('tls')}
-        />
-      )}
-      {effectiveSection === 'help' && (
-        <ConnectionHelpView
-          onOpenWebFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
-        />
-      )}
+      <Suspense
+        fallback={
+          <div className="py-16 flex items-center justify-center text-sm text-slate-500">
+            Carregando módulo...
+          </div>
+        }
+      >
+        {effectiveSection === 'overview' && isOperatorOrAdmin && (
+          <OverviewView onNavigate={setSection} />
+        )}
+        {effectiveSection === 'files' && hasPermission('files:access') && (
+          <WebFilesView initialShareId={openFileShareId} />
+        )}
+        {effectiveSection === 'shares' && hasPermission('shares:read') && (
+          <SharesView
+            prefillPath={prefillSharePath}
+            onClearPrefill={() => setPrefillSharePath(null)}
+            onOpenShareFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
+          />
+        )}
+        {effectiveSection === 'directories' && hasPermission('directories:browse') && (
+          <DirectoriesView onShareDirectory={handleShareDirectory} />
+        )}
+        {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
+        {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
+        {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
+        {effectiveSection === 'tls' && hasPermission('service:control') && (
+          <TlsCertificateView onOpenSettings={() => setSection('system-settings')} />
+        )}
+        {effectiveSection === 'system-settings' && hasPermission('service:control') && (
+          <SystemSettingsView
+            onOpenHelp={() => setSection('help')}
+            onOpenTls={() => setSection('tls')}
+          />
+        )}
+        {effectiveSection === 'help' && (
+          <ConnectionHelpView
+            onOpenWebFiles={hasPermission('files:access') ? handleOpenShareFiles : undefined}
+          />
+        )}
+      </Suspense>
     </AppShell>
   );
 }

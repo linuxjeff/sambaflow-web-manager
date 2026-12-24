@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -26,8 +26,11 @@ import {
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
-import { TwoFactorModal } from '../auth/TwoFactorModal';
 import type { NavSection } from '../dashboard/OverviewView';
+
+const TwoFactorModal = lazy(() =>
+  import('../auth/TwoFactorModal').then((m) => ({ default: m.TwoFactorModal }))
+);
 
 interface NavItem {
   id: NavSection;
@@ -480,7 +483,9 @@ export function AppShell({
       </div>
 
       {twoFactorModalOpen && (
-        <TwoFactorModal onClose={() => setTwoFactorModalOpen(false)} />
+        <Suspense fallback={null}>
+          <TwoFactorModal onClose={() => setTwoFactorModalOpen(false)} />
+        </Suspense>
       )}
 
       {/* Self-service change password modal */}

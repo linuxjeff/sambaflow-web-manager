@@ -9,11 +9,22 @@ interface SessionRecord {
   tokenId: string;
   userId: string;
   isEnvAdmin: boolean;
+  createdAt: number;
   expiresAt: number;
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_SESSIONS_PER_USER = 10;
+const MAX_TOTAL_SESSIONS = 1000;
 const activeSessions = new Map<string, SessionRecord>();
+
+function pruneExpiredSessions(now = Date.now()): void {
+  for (const [id, session] of activeSessions.entries()) {
+    if (session.expiresAt <= now) {
+      activeSessions.delete(id);
+    }
+  }
+}
 
 function signToken(tokenId: string): string {
   const sig = crypto
@@ -42,12 +53,46 @@ function verifyTokenFormat(rawToken: string): string | null {
 }
 
 export function createSession(userId: string, isEnvAdmin = false): string {
+  const now = Date.now();
+  pruneExpiredSessions(now);
+
+  // Enforce per-user concurrent session cap (evict oldest first)
+  const userSessions: SessionRecord[] = [];
+  for (const session of activeSessions.values()) {
+    if (session.userId === userId) {
+      userSessions.push(session);
+    }
+  }
+  if (userSessions.length >= MAX_SESSIONS_PER_USER) {
+    userSessions.sort((a, b) => a.createdAt - b.createdAt);
+    const excess = userSessions.length - MAX_SESSIONS_PER_USER + 1;
+    for (let i = 0; i < excess; i += 1) {
+      activeSessions.delete(userSessions[i].tokenId);
+    }
+  }
+
+  // Enforce global session cap
+  if (activeSessions.size >= MAX_TOTAL_SESSIONS) {
+    let oldestId: string | null = null;
+    let oldestCreated = Infinity;
+    for (const [id, s] of activeSessions.entries()) {
+      if (s.createdAt < oldestCreated) {
+        oldestCreated = s.createdAt;
+        oldestId = id;
+      }
+    }
+    if (oldestId) {
+      activeSessions.delete(oldestId);
+    }
+  }
+
   const tokenId = crypto.randomBytes(24).toString('base64url');
   activeSessions.set(tokenId, {
     tokenId,
     userId,
     isEnvAdmin,
-    expiresAt: Date.now() + SESSION_TTL_MS,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
   });
   return signToken(tokenId);
 }

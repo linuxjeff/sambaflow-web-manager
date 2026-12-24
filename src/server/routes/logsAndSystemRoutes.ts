@@ -76,7 +76,25 @@ logsAndSystemRouter.get('/system/mdns', (_req, res) => {
   res.json({ mdns: mdnsService.getStatus() });
 });
 
-logsAndSystemRouter.get('/system/overview', async (_req, res) => {
+const OVERVIEW_ALLOWED_PERMISSIONS = [
+  'shares:read',
+  'users:read',
+  'logs:read',
+  'rbac:manage',
+  'directories:browse',
+  'service:control',
+] as const;
+
+logsAndSystemRouter.get('/system/overview', async (req: AuthedRequest, res) => {
+  const perms = req.user?.effectivePermissions ?? [];
+  const canViewOverview = OVERVIEW_ALLOWED_PERMISSIONS.some((p) => perms.includes(p));
+  if (!canViewOverview) {
+    res.status(403).json({
+      error: 'Permissão insuficiente para visualizar informações operacionais do servidor.',
+    });
+    return;
+  }
+
   try {
     const overview = await getSystemOverview();
     res.json(overview);

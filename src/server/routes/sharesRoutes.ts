@@ -23,6 +23,18 @@ export const sharesRouter = Router();
 sharesRouter.use(requireAuth);
 
 const ALLOWED_VFS = new Set(['full_audit', 'acl_xattr', 'recycle', 'shadow_copy2']);
+const POSIX_GROUP_RE = /^[a-z_][a-z0-9._-]{1,31}$/;
+
+function sanitizeForceGroup(raw: unknown): string {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (!cleaned) return '';
+  if (!POSIX_GROUP_RE.test(cleaned)) {
+    throw new Error(
+      'Grupo forçado inválido. Utilize apenas um nome de grupo POSIX válido (2–32 caracteres, letras minúsculas, números, ".", "_" ou "-").'
+    );
+  }
+  return cleaned;
+}
 
 function sanitizeVfs(input: unknown): string[] {
   if (!Array.isArray(input)) return ['full_audit'];
@@ -172,7 +184,7 @@ sharesRouter.post('/', requirePermission('shares:write'), async (req: AuthedRequ
     const directoryMask = validateOctalMask(String(body.directoryMask || '0770'))
       ? String(body.directoryMask)
       : '0770';
-    const forceGroup = String(body.forceGroup || '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
+    const forceGroup = sanitizeForceGroup(body.forceGroup);
 
     const expiresAt = parseShareExpiresAt(body.expiresAt);
 
@@ -290,9 +302,7 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
       createMask,
       directoryMask,
       forceGroup:
-        body.forceGroup !== undefined
-          ? String(body.forceGroup).trim().replace(/[^a-zA-Z0-9._-]/g, '')
-          : existing.forceGroup,
+        body.forceGroup !== undefined ? sanitizeForceGroup(body.forceGroup) : existing.forceGroup,
       inheritAcls:
         typeof body.inheritAcls === 'boolean' ? body.inheritAcls : existing.inheritAcls,
       vfsObjects:
@@ -302,14 +312,36 @@ sharesRouter.put('/:id', requirePermission('shares:write'), async (req: AuthedRe
       updatedAt: new Date().toISOString(),
     };
 
+    const renamed = existing.name !== updatedShare.name;
+    const closeShareNames = new Set<string>();
+    if (renamed) {
+      closeShareNames.add(existing.name);
+    }
+    if (!updatedShare.enabled) {
+      closeShareNames.add(updatedShare.name);
+    }
+
     stateStore.update((draft) => {
       const idx = draft.shares.findIndex((s) => s.id === id);
       if (idx >= 0) draft.shares[idx] = updatedShare;
+      for (const grant of draft.delegatedShares ?? []) {
+        if (grant.baseShareId !== id) continue;
+        if (renamed) {
+          grant.baseShareName = updatedShare.name;
+          if (grant.itemType === 'share' && !grant.subPath) {
+            grant.sambaShareName = updatedShare.name;
+            grant.itemName = updatedShare.name;
+          }
+        }
+        if (!updatedShare.enabled && grant.active) {
+          closeShareNames.add(grant.sambaShareName);
+        }
+      }
     });
 
     const syncRes = await syncEffectiveSmbConfigAndAcls(req.user?.username || 'admin', {
       affectedShareIds: [updatedShare.id],
-      closeShareNames: !updatedShare.enabled ? [updatedShare.name] : undefined,
+      closeShareNames: closeShareNames.size > 0 ? Array.from(closeShareNames) : undefined,
     });
 
     logEngine.record({

@@ -34,40 +34,86 @@ const sandboxDaemons: SandboxDaemonState = {
   nmbd: { active: true, startedAt: Date.now() - 420_000, pid: process.pid + 12 },
 };
 
+let cachedOsPrettyName: string | null = null;
+let cachedSambaVersion: { value: string; expiresAt: number } | null = null;
+let cachedOverview: { value: SystemOverview; expiresAt: number } | null = null;
+
+const SAMBA_VERSION_TTL_MS = 5 * 60 * 1000;
+const OVERVIEW_CACHE_TTL_MS = 2_000;
+
 function readOsPrettyName(): string {
+  if (cachedOsPrettyName) return cachedOsPrettyName;
   try {
     const content = fs.readFileSync('/etc/os-release', 'utf-8');
     const match = content.match(/^PRETTY_NAME="?(.*?)"?$/m);
-    if (match?.[1]) return match[1];
+    if (match?.[1]) {
+      cachedOsPrettyName = match[1];
+      return cachedOsPrettyName;
+    }
   } catch {
     // Fallback
   }
-  return `${os.type()} ${os.release()}`;
+  cachedOsPrettyName = `${os.type()} ${os.release()}`;
+  return cachedOsPrettyName;
 }
 
 async function detectSambaVersion(): Promise<string> {
+  const now = Date.now();
+  if (cachedSambaVersion && cachedSambaVersion.expiresAt > now) {
+    return cachedSambaVersion.value;
+  }
+  let version = 'Samba 4.21.x (Perfil alvo Debian 13 / Ubuntu 26.04)';
   if (serverConfig.mode === 'system') {
     try {
-      const { stdout } = await execFileAsync('smbd', ['-V']);
-      return stdout.trim();
+      const { stdout } = await execFileAsync('smbd', ['-V'], { timeout: 5_000 });
+      version = stdout.trim() || 'Samba 4.21 (Debian/Ubuntu)';
     } catch {
-      return 'Samba 4.21 (Debian/Ubuntu)';
+      version = 'Samba 4.21 (Debian/Ubuntu)';
     }
   }
-  return 'Samba 4.21.x (Perfil alvo Debian 13 / Ubuntu 26.04)';
+  cachedSambaVersion = { value: version, expiresAt: now + SAMBA_VERSION_TTL_MS };
+  return version;
+}
+
+function readProcessRssMb(pid: number): number {
+  if (!Number.isInteger(pid) || pid <= 0) return 0;
+  try {
+    const statm = fs.readFileSync(`/proc/${pid}/statm`, 'utf-8').trim().split(/\s+/);
+    const residentPages = Number(statm[1] || 0);
+    if (Number.isFinite(residentPages) && residentPages > 0) {
+      return Number(((residentPages * 4096) / (1024 * 1024)).toFixed(1));
+    }
+  } catch {
+    // Ignore when /proc is restricted
+  }
+  return 0;
 }
 
 async function querySystemdService(name: 'smbd' | 'nmbd'): Promise<ServiceStatus> {
   if (serverConfig.mode === 'system') {
     try {
-      const { stdout } = await execFileAsync('systemctl', ['is-active', name]);
-      const active = stdout.trim() === 'active';
-      let pid = 0;
-      try {
-        const pidRes = await execFileAsync('systemctl', ['show', '-p', 'MainPID', '--value', name]);
-        pid = Number(pidRes.stdout.trim()) || 0;
-      } catch {
-        pid = 0;
+      const { stdout } = await execFileAsync(
+        'systemctl',
+        ['show', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'MemoryCurrent', '--', name],
+        { timeout: 5_000 }
+      );
+      const props = new Map<string, string>();
+      for (const line of stdout.split('\n')) {
+        const eq = line.indexOf('=');
+        if (eq > 0) {
+          props.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+        }
+      }
+      const active = props.get('ActiveState') === 'active';
+      const pid = Number(props.get('MainPID') || 0) || 0;
+      const memBytes = Number(props.get('MemoryCurrent') || 0);
+      let memoryMb = 0;
+      if (active) {
+        if (Number.isFinite(memBytes) && memBytes > 0 && memBytes < Number.MAX_SAFE_INTEGER) {
+          memoryMb = Number((memBytes / (1024 * 1024)).toFixed(1));
+        } else {
+          memoryMb = readProcessRssMb(pid);
+        }
       }
       return {
         name,
@@ -75,7 +121,7 @@ async function querySystemdService(name: 'smbd' | 'nmbd'): Promise<ServiceStatus
         state: active ? 'active' : 'stopped',
         pid,
         uptimeSeconds: active ? Math.floor(os.uptime()) : 0,
-        memoryMb: active ? 24.5 : 0,
+        memoryMb,
       };
     } catch {
       return {
@@ -101,6 +147,11 @@ async function querySystemdService(name: 'smbd' | 'nmbd'): Promise<ServiceStatus
 }
 
 export async function getSystemOverview(): Promise<SystemOverview> {
+  const now = Date.now();
+  if (cachedOverview && cachedOverview.expiresAt > now) {
+    return cachedOverview.value;
+  }
+
   const state = stateStore.get();
   const [smbd, nmbd, sambaVersion] = await Promise.all([
     querySystemdService('smbd'),
@@ -118,7 +169,7 @@ export async function getSystemOverview(): Promise<SystemOverview> {
     memoryMb: panelMemMb,
   };
 
-  return {
+  const overview: SystemOverview = {
     mode: serverConfig.mode,
     hostname: os.hostname(),
     osPrettyName: readOsPrettyName(),
@@ -140,6 +191,9 @@ export async function getSystemOverview(): Promise<SystemOverview> {
       activeSessions: getActiveSessionCount(),
     },
   };
+
+  cachedOverview = { value: overview, expiresAt: now + OVERVIEW_CACHE_TTL_MS };
+  return overview;
 }
 
 export async function validateAndSyncSmbConf(actorUsername: string): Promise<{
@@ -239,6 +293,8 @@ export async function controlSambaService(
       }
     }
   }
+
+  cachedOverview = null;
 
   const message = `Ação "${action}" executada no serviço ${serviceName}.service.`;
   logEngine.record({
