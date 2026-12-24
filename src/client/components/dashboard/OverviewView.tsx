@@ -14,6 +14,7 @@ import {
 import type { LogEntry, MdnsMode, SystemOverview } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 
 export type NavSection =
   | 'overview'
@@ -56,9 +57,11 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const handleCopyMdnsUrl = (url: string) => {
-    void navigator.clipboard?.writeText(url);
-    setCopiedMdns(true);
-    window.setTimeout(() => setCopiedMdns(false), 2000);
+    void copyTextToClipboard(url).then((ok) => {
+      if (!ok) return;
+      setCopiedMdns(true);
+      window.setTimeout(() => setCopiedMdns(false), 2000);
+    });
   };
 
   const loadData = useCallback(async () => {

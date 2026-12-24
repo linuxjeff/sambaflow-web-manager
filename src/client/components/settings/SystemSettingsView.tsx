@@ -16,6 +16,7 @@ import {
 import type { SystemSettings } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 
 const HTTP_PORT_PRESETS = [
   { port: 80, label: '80 (padrão)' },
@@ -85,9 +86,11 @@ export function SystemSettingsView({
   }, [loadSettings]);
 
   const copyText = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 2000);
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 2000);
+    });
   };
 
   const cleanPreviewHost = sanitizeMdnsDraft(mdnsName).replace(/^-+|-+$/g, '') || 'sambaguard';

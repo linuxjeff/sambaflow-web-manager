@@ -24,6 +24,7 @@ import type {
 } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import {
   generateStrongPassword,
   isStrongPassword,
@@ -429,8 +430,9 @@ export function AccessControlView() {
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(createdOperator.username);
-                  setCopiedOperatorLogin(true);
+                  void copyTextToClipboard(createdOperator.username).then((ok) => {
+                    if (ok) setCopiedOperatorLogin(true);
+                  });
                 }}
                 className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 dark:border-sky-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-slate-800"
               >

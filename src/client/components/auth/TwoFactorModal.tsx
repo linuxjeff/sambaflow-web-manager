@@ -15,6 +15,7 @@ import {
 import type { AuthenticatedUser, TwoFactorSetupStartResponse } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -127,22 +128,22 @@ export function TwoFactorModal({ onClose }: { onClose: () => void }) {
 
   const handleCopySecret = async () => {
     if (!setupData) return;
-    try {
-      await navigator.clipboard.writeText(setupData.secret);
+    const ok = await copyTextToClipboard(setupData.secret);
+    if (ok) {
       setCopiedSecret(true);
-      setTimeout(() => setCopiedSecret(false), 2000);
-    } catch {
+      window.setTimeout(() => setCopiedSecret(false), 2000);
+    } else {
       setError('Não foi possível copiar automaticamente. Selecione a chave manualmente.');
     }
   };
 
   const handleCopyAllCodes = async () => {
     if (!freshRecoveryCodes) return;
-    try {
-      await navigator.clipboard.writeText(freshRecoveryCodes.join('\n'));
+    const ok = await copyTextToClipboard(freshRecoveryCodes.join('\n'));
+    if (ok) {
       setCopiedCodes(true);
-      setTimeout(() => setCopiedCodes(false), 2000);
-    } catch {
+      window.setTimeout(() => setCopiedCodes(false), 2000);
+    } else {
       setError('Não foi possível copiar automaticamente. Utilize o botão de download (.txt).');
     }
   };

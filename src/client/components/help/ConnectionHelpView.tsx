@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -15,6 +15,7 @@ import {
 import type { ConnectionGuideInfo } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 
 type PlatformId =
   | 'windows'
@@ -64,20 +65,23 @@ function CopySnippet({
   label,
   value,
   copiedKey,
+  failedKey,
   onCopy,
 }: {
   id: string;
   label: string;
   value: string;
   copiedKey: string | null;
+  failedKey?: string | null;
   onCopy: (key: string, val: string) => void;
 }) {
   const copied = copiedKey === id;
+  const failed = failedKey === id;
   return (
     <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3.5 py-2.5 flex items-center justify-between gap-3">
       <div className="min-w-0">
         <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{label}</div>
-        <div className="mt-0.5 font-mono text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 break-all">
+        <div className="mt-0.5 font-mono text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 break-all select-all">
           {value}
         </div>
       </div>
@@ -90,6 +94,11 @@ function CopySnippet({
           <>
             <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
             Copiado
+          </>
+        ) : failed ? (
+          <>
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            Selecione
           </>
         ) : (
           <>
@@ -115,6 +124,8 @@ export function ConnectionHelpView({
   const [selectedHost, setSelectedHost] = useState<string>('');
   const [selectedShareName, setSelectedShareName] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyFailedKey, setCopyFailedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const loadInfo = useCallback(async () => {
     if (!token) return;
@@ -141,10 +152,32 @@ export function ConnectionHelpView({
     void loadInfo();
   }, [loadInfo]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCopy = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 2000);
+    void copyTextToClipboard(text).then((ok) => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (ok) {
+        setCopyFailedKey(null);
+        setCopiedKey(key);
+      } else {
+        setCopiedKey(null);
+        setCopyFailedKey(key);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        setCopyFailedKey(null);
+        copyTimerRef.current = null;
+      }, 2200);
+    });
   };
 
   const hostOptions = useMemo(() => {
@@ -179,6 +212,14 @@ export function ConnectionHelpView({
   const uncPath = `\\\\${activeHost}${winShareSegment}`;
   const uncSharePath = `\\\\${activeHost}\\${shareNameForCmd}`;
   const domainUser = `${workgroup}\\${username}`;
+  const safeMountFolder = shareNameForCmd.replace(/[^a-zA-Z0-9._-]/g, '_') || 'compartilhamento';
+  const safeCredUser = username.replace(/[^a-zA-Z0-9._-]/g, '_') || 'usuario';
+  const fstabSharePath = `//${activeHost}/${shareNameForCmd.replace(/ /g, '\\040')}`;
+  const fstabMountPoint = `/mnt/${safeMountFolder}`;
+  const fstabCredFile = `/etc/smbcredentials-${safeCredUser}`;
+  const fstabLine = `${fstabSharePath} ${fstabMountPoint} cifs credentials=${fstabCredFile},vers=3.0,uid=1000,gid=1000,iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0`;
+  const fstabPrepCmd = `sudo mkdir -p ${fstabMountPoint} && printf 'username=%s\\npassword=SUA_SENHA\\ndomain=%s\\n' '${username}' '${workgroup}' | sudo tee ${fstabCredFile} >/dev/null && sudo chmod 600 ${fstabCredFile}`;
+  const fstabApplyCmd = 'sudo systemctl daemon-reload && sudo mount -a';
   const webUrl =
     typeof window !== 'undefined'
       ? window.location.origin
@@ -297,7 +338,11 @@ export function ConnectionHelpView({
                 onClick={() => handleCopy('login-user', username)}
                 className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline shrink-0"
               >
-                {copiedKey === 'login-user' ? 'Copiado' : 'Copiar'}
+                {copiedKey === 'login-user'
+                  ? 'Copiado'
+                  : copyFailedKey === 'login-user'
+                    ? 'Selecione'
+                    : 'Copiar'}
               </button>
             </div>
           </div>
@@ -373,6 +418,7 @@ export function ConnectionHelpView({
                 label="Endereço de rede (Explorador de Arquivos)"
                 value={uncPath}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -410,6 +456,7 @@ export function ConnectionHelpView({
                   label="Comando opcional (Prompt de Comando ou PowerShell)"
                   value={`net use Z: ${uncSharePath} /user:${domainUser} /persistent:yes`}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
               </div>
@@ -432,6 +479,7 @@ export function ConnectionHelpView({
                 label="Endereço SMB para o Nautilus"
                 value={smbUri}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -476,6 +524,7 @@ export function ConnectionHelpView({
                 label="Endereço SMB para o Dolphin"
                 value={smbUri}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -512,6 +561,7 @@ export function ConnectionHelpView({
                 label="Endereço SMB"
                 value={smbUri}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -537,10 +587,10 @@ export function ConnectionHelpView({
             <>
               <div>
                 <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  Linux — Terminal (gio, smbclient e montagem CIFS)
+                  Linux — Terminal (gio, smbclient, CIFS e fstab)
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Ideal para servidores sem interface gráfica, scripts e montagem permanente.
+                  Ideal para servidores sem interface gráfica, scripts e montagem permanente ao iniciar.
                 </p>
               </div>
 
@@ -550,6 +600,7 @@ export function ConnectionHelpView({
                   label="1. Montar no desktop sem precisar de root (GVFS / Nautilus / Thunar)"
                   value={`gio mount ${smbUri}`}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
 
@@ -558,16 +609,65 @@ export function ConnectionHelpView({
                   label="2. Testar conexão e listar arquivos via smbclient"
                   value={`smbclient //${activeHost}/${shareNameForCmd} -U ${username}`}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
 
                 <CopySnippet
                   id="cli-cifs"
-                  label="3. Montar em uma pasta local via kernel CIFS (requer cifs-utils)"
-                  value={`sudo mount -t cifs //${activeHost}/${shareNameForCmd} /mnt/${shareNameForCmd} -o username=${username},vers=3.0,uid=$(id -u),gid=$(id -g)`}
+                  label="3. Montar temporariamente em uma pasta local via kernel CIFS (requer cifs-utils)"
+                  value={`sudo mount -t cifs //${activeHost}/${shareNameForCmd} ${fstabMountPoint} -o username=${username},vers=3.0,uid=$(id -u),gid=$(id -g)`}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
+              </div>
+
+              <div className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-white text-xs uppercase tracking-wider">
+                    Montagem permanente automática (/etc/fstab)
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Monta a pasta automaticamente ao ligar o computador sem expor a senha no arquivo <span className="font-mono">/etc/fstab</span>.
+                  </p>
+                </div>
+
+                <CopySnippet
+                  id="cli-fstab-prep"
+                  label="4. Criar a pasta local e o arquivo de credenciais seguro (substitua SUA_SENHA)"
+                  value={fstabPrepCmd}
+                  copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
+                  onCopy={handleCopy}
+                />
+
+                <CopySnippet
+                  id="cli-fstab-line"
+                  label="5. Linha para adicionar ao final do /etc/fstab (sudo nano /etc/fstab)"
+                  value={fstabLine}
+                  copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
+                  onCopy={handleCopy}
+                />
+
+                <CopySnippet
+                  id="cli-fstab-apply"
+                  label="6. Recarregar e testar a montagem sem precisar reiniciar"
+                  value={fstabApplyCmd}
+                  copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
+                  onCopy={handleCopy}
+                />
+
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs text-slate-600 dark:text-slate-400 space-y-1">
+                  <div>
+                    <strong>Por que usar <span className="font-mono">_netdev,nofail,x-systemd.automount</span>:</strong> aguarda a rede ficar pronta, monta sob demanda e impede que o Linux trave na inicialização se o servidor estiver desligado.
+                  </div>
+                  <div>
+                    Caso o seu usuário local tenha UID/GID diferente de <span className="font-mono">1000</span>, verifique com <span className="font-mono">id</span> e ajuste <span className="font-mono">uid=</span> e <span className="font-mono">gid=</span> na linha do <span className="font-mono">/etc/fstab</span>.
+                  </div>
+                </div>
               </div>
 
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -592,6 +692,7 @@ export function ConnectionHelpView({
                 label="Endereço SMB para o Finder"
                 value={smbUri}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -632,6 +733,7 @@ export function ConnectionHelpView({
                   label="Servidor / Host"
                   value={activeHost}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
                 <CopySnippet
@@ -639,6 +741,7 @@ export function ConnectionHelpView({
                   label="Usuário (Porta 445)"
                   value={username}
                   copiedKey={copiedKey}
+                  failedKey={copyFailedKey}
                   onCopy={handleCopy}
                 />
               </div>
@@ -682,6 +785,7 @@ export function ConnectionHelpView({
                 label="Endereço do Servidor (App Arquivos)"
                 value={smbRootUri}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -721,6 +825,7 @@ export function ConnectionHelpView({
                 label="URL do compartilhamento de arquivos"
                 value={uncSharePath}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
@@ -757,6 +862,7 @@ export function ConnectionHelpView({
                 label="Endereço do painel Web"
                 value={webUrl}
                 copiedKey={copiedKey}
+                failedKey={copyFailedKey}
                 onCopy={handleCopy}
               />
 
