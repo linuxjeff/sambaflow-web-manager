@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { serverConfig } from './src/server/config.ts';
+import { startSessionSweepScheduler, stopSessionSweepScheduler } from './src/server/auth/session.ts';
 import { stateStore } from './src/server/db/store.ts';
 import { authRouter } from './src/server/routes/authRoutes.ts';
 import { directoriesRouter } from './src/server/routes/directoriesRoutes.ts';
@@ -44,6 +45,7 @@ function resolveStaticDistDir(): string {
 async function bootstrap(): Promise<void> {
   initializeSmbConfOnBoot();
   startShareExpirationScheduler();
+  startSessionSweepScheduler();
 
   const isProd = process.env.NODE_ENV === 'production';
   const state = stateStore.get();
@@ -245,6 +247,11 @@ async function bootstrap(): Promise<void> {
       logWss.close();
     } catch {
       // Best-effort WebSocket cleanup
+    }
+    try {
+      stopSessionSweepScheduler();
+    } catch {
+      // Best-effort session persistence cleanup
     }
     try {
       logEngine.shutdown();

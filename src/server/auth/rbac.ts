@@ -1,11 +1,15 @@
-import type {
-  AccessGroup,
-  AdminProfile,
-  AuthenticatedUser,
-  PermissionKey,
+import {
+  type AccessGroup,
+  type AdminProfile,
+  type AuthenticatedUser,
+  DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
+  type EffectiveSessionPolicy,
+  type GlobalSessionPolicy,
+  type PermissionKey,
+  PERMISSION_CATALOG,
 } from '../../shared/types.ts';
-import type { StoredPanelUser } from '../db/store.ts';
-import { PERMISSION_CATALOG } from '../../shared/types.ts';
+import { stateStore, type StoredPanelUser } from '../db/store.ts';
 import {
   computePasswordExpiration,
   DEFAULT_PASSWORD_MAX_AGE_DAYS,
@@ -24,10 +28,42 @@ export function sanitizePermissions(input: unknown): PermissionKey[] {
   return Array.from(unique);
 }
 
+export function resolveEffectiveSessionPolicy(
+  userOverrides: {
+    sessionIdleTimeoutMinutes?: number | null;
+    maxConcurrentSessions?: number | null;
+  },
+  globalPolicy?: GlobalSessionPolicy
+): EffectiveSessionPolicy {
+  const globalIdle =
+    typeof globalPolicy?.sessionIdleTimeoutMinutes === 'number'
+      ? globalPolicy.sessionIdleTimeoutMinutes
+      : DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES;
+  const globalMax =
+    typeof globalPolicy?.maxConcurrentSessions === 'number'
+      ? globalPolicy.maxConcurrentSessions
+      : DEFAULT_MAX_CONCURRENT_SESSIONS;
+
+  const hasCustomIdle =
+    typeof userOverrides.sessionIdleTimeoutMinutes === 'number' &&
+    Number.isInteger(userOverrides.sessionIdleTimeoutMinutes);
+  const hasCustomMax =
+    typeof userOverrides.maxConcurrentSessions === 'number' &&
+    Number.isInteger(userOverrides.maxConcurrentSessions);
+
+  return {
+    idleTimeoutMinutes: hasCustomIdle ? userOverrides.sessionIdleTimeoutMinutes! : globalIdle,
+    maxConcurrentSessions: hasCustomMax ? userOverrides.maxConcurrentSessions! : globalMax,
+    idleTimeoutSource: hasCustomIdle ? 'custom' : 'global',
+    maxConcurrentSessionsSource: hasCustomMax ? 'custom' : 'global',
+  };
+}
+
 export function resolveAuthenticatedUser(
   user: StoredPanelUser,
   profiles: AdminProfile[],
-  groups: AccessGroup[]
+  groups: AccessGroup[],
+  globalSessionPolicy?: GlobalSessionPolicy
 ): AuthenticatedUser {
   const profile = profiles.find((p) => p.id === user.profileId);
   const assignedGroups = groups.filter((g) => user.groupIds.includes(g.id));
@@ -69,6 +105,20 @@ export function resolveAuthenticatedUser(
       ? user.twoFactorPromptSnoozedUntil
       : null;
 
+  const sessionIdleTimeoutMinutes =
+    typeof user.sessionIdleTimeoutMinutes === 'number' && Number.isInteger(user.sessionIdleTimeoutMinutes)
+      ? user.sessionIdleTimeoutMinutes
+      : null;
+  const maxConcurrentSessions =
+    typeof user.maxConcurrentSessions === 'number' && Number.isInteger(user.maxConcurrentSessions)
+      ? user.maxConcurrentSessions
+      : null;
+  const resolvedGlobalPolicy = globalSessionPolicy ?? stateStore.get().systemSettings.sessionPolicy;
+  const effectiveSessionPolicy = resolveEffectiveSessionPolicy(
+    { sessionIdleTimeoutMinutes, maxConcurrentSessions },
+    resolvedGlobalPolicy
+  );
+
   return {
     ...safeUser,
     mustChangePassword,
@@ -83,5 +133,8 @@ export function resolveAuthenticatedUser(
     twoFactorEnabledAt,
     twoFactorRecoveryCodesRemaining,
     twoFactorPromptSnoozedUntil,
+    sessionIdleTimeoutMinutes,
+    maxConcurrentSessions,
+    effectiveSessionPolicy,
   };
 }

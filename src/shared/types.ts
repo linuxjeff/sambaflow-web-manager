@@ -129,6 +129,32 @@ export interface AccessGroup {
   createdAt: string;
 }
 
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES = 60;
+export const MIN_SESSION_IDLE_TIMEOUT_MINUTES = 5;
+export const MAX_SESSION_IDLE_TIMEOUT_MINUTES = 720;
+export const DEFAULT_MAX_CONCURRENT_SESSIONS = 3;
+export const MIN_MAX_CONCURRENT_SESSIONS = 1;
+export const MAX_MAX_CONCURRENT_SESSIONS = 20;
+export const SESSION_MAX_LIFETIME_HOURS = 12;
+
+export type SessionTerminationCode =
+  | 'SESSION_IDLE_EXPIRED'
+  | 'SESSION_LIMIT_EXCEEDED'
+  | 'SESSION_EXPIRED'
+  | 'SESSION_REVOKED';
+
+export interface GlobalSessionPolicy {
+  sessionIdleTimeoutMinutes: number; // 0 = disabled (max 12h lifetime only), or 5..720
+  maxConcurrentSessions: number; // 0 = unlimited, or 1..20
+}
+
+export interface EffectiveSessionPolicy {
+  idleTimeoutMinutes: number;
+  maxConcurrentSessions: number;
+  idleTimeoutSource: 'global' | 'custom';
+  maxConcurrentSessionsSource: 'global' | 'custom';
+}
+
 export interface PanelUser {
   id: string;
   username: string;
@@ -146,6 +172,8 @@ export interface PanelUser {
   twoFactorEnabledAt?: string | null;
   twoFactorRecoveryCodesRemaining?: number;
   twoFactorPromptSnoozedUntil?: string | null;
+  sessionIdleTimeoutMinutes?: number | null; // null = global, 0 = disabled, 5..720 = custom
+  maxConcurrentSessions?: number | null; // null = global, 0 = unlimited, 1..20 = custom
 }
 
 export interface AuthenticatedUser extends PanelUser {
@@ -160,6 +188,9 @@ export interface AuthenticatedUser extends PanelUser {
   twoFactorEnabledAt: string | null;
   twoFactorRecoveryCodesRemaining: number;
   twoFactorPromptSnoozedUntil: string | null;
+  sessionIdleTimeoutMinutes: number | null;
+  maxConcurrentSessions: number | null;
+  effectiveSessionPolicy: EffectiveSessionPolicy;
 }
 
 export interface TwoFactorLoginChallenge {

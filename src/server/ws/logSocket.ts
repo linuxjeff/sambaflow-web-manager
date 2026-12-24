@@ -2,13 +2,21 @@ import type http from 'node:http';
 import type https from 'node:https';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { LogEntry } from '../../shared/types.ts';
-import { authenticateToken } from '../auth/session.ts';
+import {
+  authenticateTokenDetailed,
+  sessionEvents,
+  type SessionPolicyUpdatedEvent,
+  type SessionTerminatedEvent,
+} from '../auth/session.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 
 interface ClientMeta {
+  channel: 'logs' | 'session';
   authenticated: boolean;
   username?: string;
+  userId?: string;
   token?: string;
+  tokenId?: string;
 }
 
 export function attachLogWebSocket(server: http.Server | https.Server): WebSocketServer {
@@ -40,34 +48,87 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
     head: Buffer
   ) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
-    if (pathname !== '/ws/logs') return;
+    if (pathname !== '/ws/logs' && pathname !== '/ws/session') return;
     if (!isAllowedWsOrigin(request)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
+    const channel: 'logs' | 'session' = pathname === '/ws/logs' ? 'logs' : 'session';
     wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit('connection', ws, request);
+      wss.emit('connection', ws, request, channel);
     });
   };
 
   server.on('upgrade', onUpgrade);
 
-  const isClientStillAuthorized = (meta: ClientMeta): boolean => {
-    if (!meta.authenticated || !meta.token) return false;
-    const user = authenticateToken(meta.token);
-    return Boolean(
-      user && !user.passwordChangeRequired && user.effectivePermissions.includes('logs:read')
-    );
+  const checkClientSession = (meta: ClientMeta) => {
+    if (!meta.authenticated || !meta.token) {
+      return { ok: false as const, code: 'SESSION_REVOKED', message: 'Sessão não autenticada.' };
+    }
+    // Never renew lastActivityAt from WebSocket heartbeats or log fanout
+    const auth = authenticateTokenDetailed(meta.token, { touchActivity: false });
+    if (!auth.ok) {
+      return { ok: false as const, code: auth.code, message: auth.error };
+    }
+    if (meta.channel === 'logs') {
+      if (auth.user.passwordChangeRequired || !auth.user.effectivePermissions.includes('logs:read')) {
+        return { ok: false as const, code: 'FORBIDDEN', message: 'Permissão logs:read revogada.' };
+      }
+    }
+    return { ok: true as const, user: auth.user };
+  };
+
+  const disconnectWithNotice = (ws: WebSocket, code: string, message: string) => {
+    try {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'session_terminated', code, message }));
+      }
+    } catch {
+      // Ignore write error on closing socket
+    }
+    try {
+      ws.close(4001, code);
+    } catch {
+      // Ignore close error
+    }
+    clients.delete(ws);
+  };
+
+  const onSessionTerminated = (evt: SessionTerminatedEvent) => {
+    for (const [ws, meta] of Array.from(clients.entries())) {
+      if (!meta.authenticated || meta.tokenId !== evt.tokenId) continue;
+      disconnectWithNotice(ws, evt.code, evt.message);
+    }
+  };
+
+  const onSessionPolicyUpdated = (evt: SessionPolicyUpdatedEvent) => {
+    const payload = JSON.stringify({
+      type: 'session_policy_updated',
+      scope: evt.scope,
+      userId: evt.userId ?? null,
+    });
+    for (const [ws, meta] of clients.entries()) {
+      if (!meta.authenticated || ws.readyState !== WebSocket.OPEN) continue;
+      if (evt.scope === 'global' || (evt.userId && meta.userId === evt.userId)) {
+        try {
+          ws.send(payload);
+        } catch {
+          // Ignore send errors
+        }
+      }
+    }
   };
 
   const onLog = (entry: LogEntry) => {
     const payload = JSON.stringify({ type: 'log', entry });
-    for (const [ws, meta] of clients.entries()) {
-      if (!meta.authenticated || ws.readyState !== WebSocket.OPEN) continue;
-      if (!isClientStillAuthorized(meta)) {
-        ws.close(4001, 'Session expired or revoked');
-        clients.delete(ws);
+    for (const [ws, meta] of Array.from(clients.entries())) {
+      if (meta.channel !== 'logs' || !meta.authenticated || ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      const check = checkClientSession(meta);
+      if (!check.ok) {
+        disconnectWithNotice(ws, check.code, check.message);
         continue;
       }
       ws.send(payload);
@@ -75,9 +136,11 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
   };
 
   logEngine.on('log', onLog);
+  sessionEvents.on('terminated', onSessionTerminated);
+  sessionEvents.on('policy-updated', onSessionPolicyUpdated);
 
-  wss.on('connection', (ws) => {
-    clients.set(ws, { authenticated: false });
+  wss.on('connection', (ws: WebSocket, _req: http.IncomingMessage, channel: 'logs' | 'session' = 'logs') => {
+    clients.set(ws, { channel, authenticated: false });
 
     // Require client authentication within 5 seconds
     const authTimeout = setTimeout(() => {
@@ -96,10 +159,12 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
 
         if (msg.type === 'ping') {
           const meta = clients.get(ws);
-          if (meta?.authenticated && !isClientStillAuthorized(meta)) {
-            ws.close(4001, 'Session expired or revoked');
-            clients.delete(ws);
-            return;
+          if (meta?.authenticated) {
+            const check = checkClientSession(meta);
+            if (!check.ok) {
+              disconnectWithNotice(ws, check.code, check.message);
+              return;
+            }
           }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'pong' }));
@@ -108,16 +173,22 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
         }
 
         if (msg.type === 'auth') {
-          const user = authenticateToken(msg.token);
+          const meta = clients.get(ws);
+          const targetChannel = meta?.channel ?? channel;
+          const auth = authenticateTokenDetailed(msg.token, { touchActivity: false });
+          if (!auth.ok) {
+            disconnectWithNotice(ws, auth.code, auth.error);
+            return;
+          }
+
           if (
-            !user ||
-            user.passwordChangeRequired ||
-            !user.effectivePermissions.includes('logs:read')
+            targetChannel === 'logs' &&
+            (auth.user.passwordChangeRequired || !auth.user.effectivePermissions.includes('logs:read'))
           ) {
             ws.send(
               JSON.stringify({
                 type: 'error',
-                message: user?.passwordChangeRequired
+                message: auth.user.passwordChangeRequired
                   ? 'Troca obrigatória de senha pendente antes de acessar os logs.'
                   : 'Acesso negado ao stream de logs (permissão logs:read necessária).',
               })
@@ -127,14 +198,30 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
           }
 
           clearTimeout(authTimeout);
-          clients.set(ws, { authenticated: true, username: user.username, token: msg.token });
+          clients.set(ws, {
+            channel: targetChannel,
+            authenticated: true,
+            username: auth.user.username,
+            userId: auth.user.id,
+            token: msg.token,
+            tokenId: auth.tokenId,
+          });
 
-          ws.send(
-            JSON.stringify({
-              type: 'init',
-              entries: logEngine.getRecent({ limit: 150 }),
-            })
-          );
+          if (targetChannel === 'logs') {
+            ws.send(
+              JSON.stringify({
+                type: 'init',
+                entries: logEngine.getRecent({ limit: 150 }),
+              })
+            );
+          } else {
+            ws.send(
+              JSON.stringify({
+                type: 'session_ready',
+                effectiveSessionPolicy: auth.user.effectiveSessionPolicy,
+              })
+            );
+          }
         }
       } catch {
         // Ignore malformed client frames
@@ -155,6 +242,8 @@ export function attachLogWebSocket(server: http.Server | https.Server): WebSocke
   wss.on('close', () => {
     server.off('upgrade', onUpgrade);
     logEngine.off('log', onLog);
+    sessionEvents.off('terminated', onSessionTerminated);
+    sessionEvents.off('policy-updated', onSessionPolicyUpdated);
   });
 
   return wss;

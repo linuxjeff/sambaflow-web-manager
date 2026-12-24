@@ -8,14 +8,16 @@ import {
   validatePasswordStrength,
   verifyPassword,
 } from '../auth/password.ts';
-import { resolveAuthenticatedUser } from '../auth/rbac.ts';
+import { resolveAuthenticatedUser, resolveEffectiveSessionPolicy } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
   createSession,
+  getGlobalSessionPolicy,
   requireAuth,
   requireAuthAllowPasswordChange,
   revokeSession,
   revokeSessionsForUser,
+  touchSessionActivity,
 } from '../auth/session.ts';
 import {
   buildOtpAuthUri,
@@ -224,6 +226,9 @@ authRouter.post('/login', (req, res) => {
         twoFactorEnabledAt: null,
         twoFactorRecoveryCodesRemaining: 0,
         twoFactorPromptSnoozedUntil: null,
+        sessionIdleTimeoutMinutes: null,
+        maxConcurrentSessions: null,
+        effectiveSessionPolicy: resolveEffectiveSessionPolicy({}, getGlobalSessionPolicy()),
       };
 
       logEngine.record({
@@ -485,6 +490,17 @@ authRouter.post('/login/2fa', (req, res) => {
 
 authRouter.get('/me', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
   res.json({ user: req.user });
+});
+
+authRouter.post('/ping', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {
+  if (req.sessionTokenId) {
+    touchSessionActivity(req.sessionTokenId, false);
+  }
+  res.json({
+    ok: true,
+    serverTime: new Date().toISOString(),
+    effectiveSessionPolicy: req.user?.effectiveSessionPolicy ?? null,
+  });
 });
 
 authRouter.post('/logout', requireAuthAllowPasswordChange, (req: AuthedRequest, res) => {

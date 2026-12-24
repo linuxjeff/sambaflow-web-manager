@@ -10,9 +10,16 @@ import {
 import { resolveAuthenticatedUser, sanitizePermissions } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
+  enforceConcurrentSessionLimit,
+  enforceGlobalConcurrentSessionLimits,
+  getGlobalSessionPolicy,
+  notifySessionPolicyUpdated,
   requireAuth,
   requirePermission,
   revokeSessionsForUser,
+  sweepExpiredAndIdleSessions,
+  validateMaxConcurrentSessions,
+  validateSessionIdleTimeout,
 } from '../auth/session.ts';
 import { clearTwoFactorTransientStateForUser } from '../auth/totp.ts';
 import { stateStore } from '../db/store.ts';
@@ -25,16 +32,91 @@ rbacRouter.use(requireAuth);
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{3,32}$/;
 
+function formatIdlePolicyLabel(val: number | null): string {
+  if (val === null) return 'padrão global';
+  if (val === 0) return 'desativado';
+  return `${val} min`;
+}
+
+function formatConcurrentPolicyLabel(val: number | null): string {
+  if (val === null) return 'padrão global';
+  if (val === 0) return 'ilimitado';
+  return `${val}x`;
+}
+
 rbacRouter.get('/overview', requirePermission('rbac:manage'), (_req, res) => {
   const state = stateStore.get();
+  const sessionPolicy = getGlobalSessionPolicy();
   const users = state.panelUsers.map((u) =>
-    resolveAuthenticatedUser(u, state.profiles, state.groups)
+    resolveAuthenticatedUser(u, state.profiles, state.groups, sessionPolicy)
   );
+  const customSessionUsersCount = users.filter(
+    (u) => u.sessionIdleTimeoutMinutes !== null || u.maxConcurrentSessions !== null
+  ).length;
   res.json({
     catalog: PERMISSION_CATALOG,
     profiles: state.profiles,
     groups: state.groups,
     users,
+    sessionPolicy,
+    customSessionUsersCount,
+  });
+});
+
+// --- Global & Individual Session Policies ---
+
+rbacRouter.get('/session-policy', requirePermission('rbac:manage'), (_req, res) => {
+  const state = stateStore.get();
+  const sessionPolicy = getGlobalSessionPolicy();
+  const customSessionUsersCount = state.panelUsers.filter(
+    (u) =>
+      (typeof u.sessionIdleTimeoutMinutes === 'number' && Number.isInteger(u.sessionIdleTimeoutMinutes)) ||
+      (typeof u.maxConcurrentSessions === 'number' && Number.isInteger(u.maxConcurrentSessions))
+  ).length;
+  res.json({ sessionPolicy, customSessionUsersCount });
+});
+
+rbacRouter.put('/session-policy', requirePermission('rbac:manage'), (req: AuthedRequest, res) => {
+  let nextIdle: number;
+  let nextMax: number;
+  try {
+    nextIdle = validateSessionIdleTimeout(req.body?.sessionIdleTimeoutMinutes, false) as number;
+    nextMax = validateMaxConcurrentSessions(req.body?.maxConcurrentSessions, false) as number;
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Parâmetros de política de sessão inválidos.',
+    });
+    return;
+  }
+
+  const before = getGlobalSessionPolicy();
+  stateStore.update((draft) => {
+    draft.systemSettings.sessionPolicy = {
+      sessionIdleTimeoutMinutes: nextIdle,
+      maxConcurrentSessions: nextMax,
+    };
+    draft.systemSettings.updatedAt = new Date().toISOString();
+  });
+
+  // Immediately enforce tighter concurrent limits (preserving the admin's active session) and idle expiry
+  const evictedSessionsCount = enforceGlobalConcurrentSessionLimits(req.sessionTokenId);
+  const idleExpiredCount = sweepExpiredAndIdleSessions();
+  notifySessionPolicyUpdated('global');
+
+  const after = getGlobalSessionPolicy();
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: req.user?.username,
+    clientIp: req.ip,
+    action: 'rbac.session_policy_updated',
+    message: `Política global de sessão alterada: inatividade (${formatIdlePolicyLabel(before.sessionIdleTimeoutMinutes)} → ${formatIdlePolicyLabel(after.sessionIdleTimeoutMinutes)}), sessões simultâneas (${formatConcurrentPolicyLabel(before.maxConcurrentSessions)} → ${formatConcurrentPolicyLabel(after.maxConcurrentSessions)}).${evictedSessionsCount > 0 ? ` ${evictedSessionsCount} sessão(ões) excedente(s) encerrada(s).` : ''}${idleExpiredCount > 0 ? ` ${idleExpiredCount} sessão(ões) inativa(s) encerrada(s).` : ''}`,
+  });
+
+  res.json({
+    sessionPolicy: after,
+    evictedSessionsCount,
+    idleExpiredCount,
   });
 });
 
@@ -567,3 +649,77 @@ rbacRouter.post('/users/:id/reset-2fa', requirePermission('rbac:manage'), (req: 
 
   res.json({ ok: true, user: safeUser, selfReset: req.user?.id === id });
 });
+
+rbacRouter.put(
+  '/users/:id/session-policy',
+  requirePermission('rbac:manage'),
+  (req: AuthedRequest, res) => {
+    const { id } = req.params;
+    const state = stateStore.get();
+    const existing = state.panelUsers.find((u) => u.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'Usuário do painel não encontrado.' });
+      return;
+    }
+
+    let nextIdle: number | null;
+    let nextMax: number | null;
+    try {
+      const rawIdle =
+        req.body?.sessionIdleTimeoutMinutes === undefined
+          ? (existing.sessionIdleTimeoutMinutes ?? null)
+          : req.body.sessionIdleTimeoutMinutes;
+      const rawMax =
+        req.body?.maxConcurrentSessions === undefined
+          ? (existing.maxConcurrentSessions ?? null)
+          : req.body.maxConcurrentSessions;
+
+      nextIdle = validateSessionIdleTimeout(rawIdle, true);
+      nextMax = validateMaxConcurrentSessions(rawMax, true);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Parâmetros de política individual inválidos.',
+      });
+      return;
+    }
+
+    const beforeIdle = existing.sessionIdleTimeoutMinutes ?? null;
+    const beforeMax = existing.maxConcurrentSessions ?? null;
+
+    stateStore.update((draft) => {
+      const target = draft.panelUsers.find((u) => u.id === id);
+      if (!target) return;
+      target.sessionIdleTimeoutMinutes = nextIdle;
+      target.maxConcurrentSessions = nextMax;
+    });
+
+    const keepTokenId = req.user?.id === id ? req.sessionTokenId : undefined;
+    const evictedSessionsCount = enforceConcurrentSessionLimit(id, keepTokenId, false);
+    const idleExpiredCount = sweepExpiredAndIdleSessions();
+    notifySessionPolicyUpdated('user', id);
+
+    const nextState = stateStore.get();
+    const updated = nextState.panelUsers.find((u) => u.id === id)!;
+    const safeUser = resolveAuthenticatedUser(
+      updated,
+      nextState.profiles,
+      nextState.groups,
+      getGlobalSessionPolicy()
+    );
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: req.user?.username,
+      clientIp: req.ip,
+      action: 'rbac.user_session_policy_updated',
+      message: `Regra de sessão de "${existing.username}" alterada: inatividade (${formatIdlePolicyLabel(beforeIdle)} → ${formatIdlePolicyLabel(nextIdle)}), sessões simultâneas (${formatConcurrentPolicyLabel(beforeMax)} → ${formatConcurrentPolicyLabel(nextMax)}).${evictedSessionsCount > 0 ? ` ${evictedSessionsCount} sessão(ões) excedente(s) encerrada(s).` : ''}${idleExpiredCount > 0 ? ` ${idleExpiredCount} sessão(ões) inativa(s) encerrada(s).` : ''}`,
+    });
+
+    res.json({
+      user: safeUser,
+      evictedSessionsCount,
+      idleExpiredCount,
+    });
+  }
+);

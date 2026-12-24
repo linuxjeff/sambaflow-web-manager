@@ -1,16 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  AccessGroup,
-  AdminProfile,
-  DelegatedShareGrant,
-  PanelUser,
-  PermissionKey,
-  SambaGlobalConfig,
-  SambaGroup,
-  SambaShare,
-  SambaUserAccount,
+import {
+  type AccessGroup,
+  type AdminProfile,
+  DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
+  type DelegatedShareGrant,
+  type GlobalSessionPolicy,
+  type PanelUser,
+  type PermissionKey,
+  type SambaGlobalConfig,
+  type SambaGroup,
+  type SambaShare,
+  type SambaUserAccount,
 } from '../../shared/types.ts';
 import { serverConfig } from '../config.ts';
 
@@ -41,8 +44,14 @@ export interface StoredSystemSettings {
   webPort: number;
   httpsPort: number;
   tls: StoredTlsSettings;
+  sessionPolicy: GlobalSessionPolicy;
   updatedAt: string;
 }
+
+export const DEFAULT_GLOBAL_SESSION_POLICY: GlobalSessionPolicy = {
+  sessionIdleTimeoutMinutes: DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
+  maxConcurrentSessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
+};
 
 export interface PersistedState {
   version: number;
@@ -167,6 +176,7 @@ function createInitialState(_shareRoot: string): PersistedState {
         mode: 'none',
         updatedAt: null,
       },
+      sessionPolicy: { ...DEFAULT_GLOBAL_SESSION_POLICY },
       updatedAt: now,
     },
   };
@@ -247,6 +257,14 @@ class StateStore {
         u.twoFactorPromptSnoozedUntil = null;
         migrated = true;
       }
+      if (u.sessionIdleTimeoutMinutes === undefined) {
+        u.sessionIdleTimeoutMinutes = null;
+        migrated = true;
+      }
+      if (u.maxConcurrentSessions === undefined) {
+        u.maxConcurrentSessions = null;
+        migrated = true;
+      }
     }
     for (const su of parsed.sambaUsers ?? []) {
       if (typeof su.mustChangePassword !== 'boolean') {
@@ -268,6 +286,7 @@ class StateStore {
           mode: 'none',
           updatedAt: null,
         },
+        sessionPolicy: { ...DEFAULT_GLOBAL_SESSION_POLICY },
         updatedAt: new Date().toISOString(),
       };
       migrated = true;
@@ -290,6 +309,14 @@ class StateStore {
           mode: 'none',
           updatedAt: null,
         };
+        migrated = true;
+      }
+      if (
+        !parsed.systemSettings.sessionPolicy ||
+        typeof parsed.systemSettings.sessionPolicy.sessionIdleTimeoutMinutes !== 'number' ||
+        typeof parsed.systemSettings.sessionPolicy.maxConcurrentSessions !== 'number'
+      ) {
+        parsed.systemSettings.sessionPolicy = { ...DEFAULT_GLOBAL_SESSION_POLICY };
         migrated = true;
       }
     }

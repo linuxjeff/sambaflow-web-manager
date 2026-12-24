@@ -3,24 +3,34 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Eye,
   EyeOff,
   KeyRound,
   Pencil,
   Plus,
+  Save,
   ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
-import type {
-  AccessGroup,
-  AdminProfile,
-  AuthenticatedUser,
-  PermissionKey,
-  PermissionMeta,
+import {
+  type AccessGroup,
+  type AdminProfile,
+  type AuthenticatedUser,
+  DEFAULT_MAX_CONCURRENT_SESSIONS,
+  DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
+  type GlobalSessionPolicy,
+  MAX_MAX_CONCURRENT_SESSIONS,
+  MAX_SESSION_IDLE_TIMEOUT_MINUTES,
+  type PermissionKey,
+  type PermissionMeta,
+  SESSION_MAX_LIFETIME_HOURS,
 } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
@@ -30,6 +40,15 @@ import {
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
+import {
+  CONCURRENT_SESSION_PRESETS,
+  formatConcurrentLabel,
+  formatIdleLabel,
+  IDLE_TIMEOUT_PRESETS,
+  SessionPolicyModal,
+  validateConcurrentInput,
+  validateIdleInput,
+} from './SessionPolicyModal';
 
 const PASSWORD_AGE_PRESETS = [
   { label: '15d', days: 15 },
@@ -45,6 +64,8 @@ interface RbacOverviewResponse {
   profiles: AdminProfile[];
   groups: AccessGroup[];
   users: AuthenticatedUser[];
+  sessionPolicy: GlobalSessionPolicy;
+  customSessionUsersCount: number;
 }
 
 export function AccessControlView() {
@@ -56,6 +77,16 @@ export function AccessControlView() {
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [resetConfirmUser, setResetConfirmUser] = useState<AuthenticatedUser | null>(null);
   const [resetting2fa, setResetting2fa] = useState(false);
+
+  // Global & individual session policy controls
+  const [globalIdleInput, setGlobalIdleInput] = useState<string>(
+    String(DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES)
+  );
+  const [globalMaxInput, setGlobalMaxInput] = useState<string>(
+    String(DEFAULT_MAX_CONCURRENT_SESSIONS)
+  );
+  const [savingGlobalSession, setSavingGlobalSession] = useState(false);
+  const [sessionPolicyUser, setSessionPolicyUser] = useState<AuthenticatedUser | null>(null);
 
   // Panel user modal
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -93,6 +124,10 @@ export function AccessControlView() {
     try {
       const res = await apiRequest<RbacOverviewResponse>('/api/rbac/overview', { token });
       setData(res);
+      if (res.sessionPolicy) {
+        setGlobalIdleInput(String(res.sessionPolicy.sessionIdleTimeoutMinutes));
+        setGlobalMaxInput(String(res.sessionPolicy.maxConcurrentSessions));
+      }
     } catch (err) {
       setNotice({
         kind: 'err',
@@ -102,6 +137,59 @@ export function AccessControlView() {
       setLoading(false);
     }
   }, [token]);
+
+  const handleSaveGlobalSessionPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || savingGlobalSession) return;
+    setNotice(null);
+
+    const idleCheck = validateIdleInput(globalIdleInput);
+    if (!idleCheck.valid) {
+      setNotice({ kind: 'err', text: idleCheck.error });
+      return;
+    }
+    const maxCheck = validateConcurrentInput(globalMaxInput);
+    if (!maxCheck.valid) {
+      setNotice({ kind: 'err', text: maxCheck.error });
+      return;
+    }
+
+    setSavingGlobalSession(true);
+    try {
+      const res = await apiRequest<{
+        sessionPolicy: GlobalSessionPolicy;
+        evictedSessionsCount: number;
+        idleExpiredCount: number;
+      }>('/api/rbac/session-policy', {
+        method: 'PUT',
+        token,
+        body: {
+          sessionIdleTimeoutMinutes: idleCheck.value,
+          maxConcurrentSessions: maxCheck.value,
+        },
+      });
+      const details: string[] = [];
+      if (res.evictedSessionsCount > 0) {
+        details.push(`${res.evictedSessionsCount} sessão(ões) excedente(s) encerrada(s)`);
+      }
+      if (res.idleExpiredCount > 0) {
+        details.push(`${res.idleExpiredCount} sessão(ões) inativa(s) encerrada(s)`);
+      }
+      setNotice({
+        kind: 'ok',
+        text: `Padrão global de sessão salvo (${formatIdleLabel(res.sessionPolicy.sessionIdleTimeoutMinutes)} · ${formatConcurrentLabel(res.sessionPolicy.maxConcurrentSessions)}).${details.length > 0 ? ` ${details.join(' e ')}.` : ''}`,
+      });
+      await loadRbac();
+      await refreshUser({ backgroundSync: true });
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao salvar política global de sessão.',
+      });
+    } finally {
+      setSavingGlobalSession(false);
+    }
+  };
 
   useEffect(() => {
     void loadRbac();
@@ -511,107 +599,257 @@ export function AccessControlView() {
         </div>
       </div>
 
-      {/* Tab 1: Panel Users */}
+      {/* Tab 1: Panel Users + Global Session Policy Card */}
       {tab === 'users' && (
-        <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                <th className="px-5 py-3">Operador</th>
-                <th className="px-4 py-3">Perfil Administrativo</th>
-                <th className="px-4 py-3">Grupos de Permissão</th>
-                <th className="px-4 py-3 text-right">Permissões efetivas</th>
-                <th className="px-4 py-3">Política de Senha</th>
-                <th className="px-4 py-3">2FA</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-5 py-3 text-right">Ações</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {loading ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
-                    Carregando operadores...
-                  </td>
-                </tr>
-              ) : !data || data.users.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
-                    Nenhuma conta cadastrada no banco local.
-                  </td>
-                </tr>
-              ) : (
-                data.users.map((u) => {
-                  const ageLabel =
-                    u.passwordMaxAgeDays === 0 ? 'Sem expiração' : `${u.passwordMaxAgeDays}d`;
-                  let policyState = 'Válida';
-                  let policyTone = 'text-slate-500 dark:text-slate-400';
+        <div className="space-y-5">
+          {/* Top Card: Global Session & Inactivity Policy */}
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
+            <form onSubmit={handleSaveGlobalSessionPolicy} className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                    <SlidersHorizontal className="h-4 w-4 text-sky-700 dark:text-sky-400" />
+                    Controle de Sessão e Inatividade (Padrão Global)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Aplicado automaticamente a todos os usuários sem regra individual, com validação autoritativa no servidor e sincronização em tempo real.
+                  </p>
+                </div>
 
-                  if (u.mustChangePassword) {
-                    policyState = 'Troca 1º acesso';
-                    policyTone = 'text-amber-700 dark:text-amber-400 font-medium';
-                  } else if (u.passwordExpired) {
-                    policyState = 'Expirada';
-                    policyTone = 'text-red-700 dark:text-red-400 font-medium';
-                  } else if (u.passwordDaysRemaining !== null) {
-                    policyState = `Expira em ${u.passwordDaysRemaining}d`;
-                    policyTone =
-                      u.passwordDaysRemaining <= 5
-                        ? 'text-amber-700 dark:text-amber-400 font-medium'
-                        : 'text-slate-500 dark:text-slate-400';
-                  }
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-md whitespace-nowrap">
+                    {(data?.customSessionUsersCount ?? 0) === 1
+                      ? '1 usuário com regra individual'
+                      : `${data?.customSessionUsersCount ?? 0} usuários com regra individual`}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={savingGlobalSession || loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-60 px-3.5 py-1.5 text-xs font-medium text-white whitespace-nowrap"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingGlobalSession ? 'Salvando...' : 'Salvar padrão global'}
+                  </button>
+                </div>
+              </div>
 
-                  return (
-                    <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3.5">
-                        <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
-                          {u.username}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {u.fullName} · {u.email}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                        {u.profileName}
-                      </td>
-                      <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-400">
-                        {u.groupNames.length > 0 ? u.groupNames.join(' · ') : 'Nenhum grupo extra'}
-                      </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                        {u.effectivePermissions.length}/{data.catalog.length}
-                      </td>
-                      <td className="px-4 py-3.5 text-xs whitespace-nowrap tabular-nums">
-                        <span className="font-mono text-slate-700 dark:text-slate-300">
-                          {ageLabel}
-                        </span>
-                        <span className="mx-1.5 text-slate-300 dark:text-slate-700" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className={policyTone}>{policyState}</span>
-                      </td>
-                      <td className="px-4 py-3.5 text-xs whitespace-nowrap">
-                        {u.twoFactorEnabled ? (
-                          <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
-                            <ShieldCheck className="h-3.5 w-3.5" />
-                            2FA ativo
-                          </span>
-                        ) : (
-                          <span className="text-slate-500 dark:text-slate-400">Sem 2FA</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
-                        <span
-                          className={
-                            u.active
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-700 dark:text-red-400'
-                          }
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {/* Global Inactivity Timeout */}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <Clock className="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
+                    Tempo de inatividade para encerrar a sessão
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {IDLE_TIMEOUT_PRESETS.map((preset) => {
+                      const active = globalIdleInput.trim() === String(preset.value);
+                      return (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          onClick={() => setGlobalIdleInput(String(preset.value))}
+                          className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
                         >
-                          {u.active ? 'Ativo' : 'Desativado'}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <input
+                      type="number"
+                      aria-label="Tempo global de inatividade em minutos"
+                      min={0}
+                      max={MAX_SESSION_IDLE_TIMEOUT_MINUTES}
+                      step={1}
+                      value={globalIdleInput}
+                      onChange={(e) => setGlobalIdleInput(e.target.value)}
+                      className="w-24 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-mono text-slate-900 dark:text-slate-100"
+                    />
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      min (0 = desativado, mantém validade máxima de {SESSION_MAX_LIFETIME_HOURS}h; ou 5–720)
+                    </span>
+                  </div>
+                </div>
+
+                {/* Global Max Concurrent Sessions */}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <Users className="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
+                    Máximo de sessões simultâneas por usuário
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CONCURRENT_SESSION_PRESETS.map((preset) => {
+                      const active = globalMaxInput.trim() === String(preset.value);
+                      return (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          onClick={() => setGlobalMaxInput(String(preset.value))}
+                          className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <input
+                      type="number"
+                      aria-label="Limite global de sessões simultâneas"
+                      min={0}
+                      max={MAX_MAX_CONCURRENT_SESSIONS}
+                      step={1}
+                      value={globalMaxInput}
+                      onChange={(e) => setGlobalMaxInput(e.target.value)}
+                      className="w-24 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-mono text-slate-900 dark:text-slate-100"
+                    />
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      acessos simultâneos (0 = ilimitado; ou 1–20 — encerra as mais antigas)
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </form>
+          </section>
+
+          <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="px-5 py-3">Operador</th>
+                  <th className="px-4 py-3">Perfil Administrativo</th>
+                  <th className="px-4 py-3">Grupos de Permissão</th>
+                  <th className="px-4 py-3 text-right">Permissões efetivas</th>
+                  <th className="px-4 py-3">Política de Senha</th>
+                  <th className="px-4 py-3">Sessão</th>
+                  <th className="px-4 py-3">2FA</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-5 py-3 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {loading ? (
+                  <tr>
+                    <td colSpan={9} className="px-5 py-8 text-center text-slate-500">
+                      Carregando operadores...
+                    </td>
+                  </tr>
+                ) : !data || data.users.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-5 py-8 text-center text-slate-500">
+                      Nenhuma conta cadastrada no banco local.
+                    </td>
+                  </tr>
+                ) : (
+                  data.users.map((u) => {
+                    const ageLabel =
+                      u.passwordMaxAgeDays === 0 ? 'Sem expiração' : `${u.passwordMaxAgeDays}d`;
+                    let policyState = 'Válida';
+                    let policyTone = 'text-slate-500 dark:text-slate-400';
+
+                    if (u.mustChangePassword) {
+                      policyState = 'Troca 1º acesso';
+                      policyTone = 'text-amber-700 dark:text-amber-400 font-medium';
+                    } else if (u.passwordExpired) {
+                      policyState = 'Expirada';
+                      policyTone = 'text-red-700 dark:text-red-400 font-medium';
+                    } else if (u.passwordDaysRemaining !== null) {
+                      policyState = `Expira em ${u.passwordDaysRemaining}d`;
+                      policyTone =
+                        u.passwordDaysRemaining <= 5
+                          ? 'text-amber-700 dark:text-amber-400 font-medium'
+                          : 'text-slate-500 dark:text-slate-400';
+                    }
+
+                    const isCustomSession =
+                      u.sessionIdleTimeoutMinutes !== null || u.maxConcurrentSessions !== null;
+                    const effIdle = u.effectiveSessionPolicy?.idleTimeoutMinutes ?? 60;
+                    const effMax = u.effectiveSessionPolicy?.maxConcurrentSessions ?? 3;
+
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="px-5 py-3.5">
+                          <div className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                            {u.username}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {u.fullName} · {u.email}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                          {u.profileName}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-400">
+                          {u.groupNames.length > 0 ? u.groupNames.join(' · ') : 'Nenhum grupo extra'}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                          {u.effectivePermissions.length}/{data.catalog.length}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs whitespace-nowrap tabular-nums">
+                          <span className="font-mono text-slate-700 dark:text-slate-300">
+                            {ageLabel}
+                          </span>
+                          <span className="mx-1.5 text-slate-300 dark:text-slate-700" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className={policyTone}>{policyState}</span>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setSessionPolicyUser(u)}
+                            className="group text-left rounded-md px-2 py-1 -mx-2 -my-1 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            title="Clique para configurar a regra de sessão deste usuário"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={
+                                  isCustomSession
+                                    ? 'font-semibold text-sky-700 dark:text-sky-400'
+                                    : 'font-medium text-slate-700 dark:text-slate-300'
+                                }
+                              >
+                                {isCustomSession ? 'Personalizado' : 'Padrão global'}
+                              </span>
+                              <Pencil className="h-3 w-3 text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity" />
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {formatIdleLabel(effIdle)} · {formatConcurrentLabel(effMax)}
+                            </div>
+                          </button>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs whitespace-nowrap">
+                          {u.twoFactorEnabled ? (
+                            <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                              2FA ativo
+                            </span>
+                          ) : (
+                            <span className="text-slate-500 dark:text-slate-400">Sem 2FA</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs font-medium whitespace-nowrap">
+                          <span
+                            className={
+                              u.active
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-700 dark:text-red-400'
+                            }
+                          >
+                            {u.active ? 'Ativo' : 'Desativado'}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
                           {u.twoFactorEnabled && (
                             <button
                               type="button"
@@ -646,9 +884,10 @@ export function AccessControlView() {
                   );
                 })
               )}
-            </tbody>
-          </table>
-        </section>
+              </tbody>
+            </table>
+          </section>
+        </div>
       )}
 
       {/* Admin 2FA Reset Confirmation Modal */}
@@ -1226,6 +1465,36 @@ export function AccessControlView() {
             </form>
           </div>
         </div>
+      )}
+      {sessionPolicyUser && token && data?.sessionPolicy && (
+        <SessionPolicyModal
+          user={sessionPolicyUser}
+          globalPolicy={data.sessionPolicy}
+          token={token}
+          onClose={() => setSessionPolicyUser(null)}
+          onSaved={(result) => {
+            const eff = result.user.effectiveSessionPolicy;
+            const details: string[] = [];
+            if (result.evictedSessionsCount > 0) {
+              details.push(`${result.evictedSessionsCount} sessão(ões) excedente(s) encerrada(s)`);
+            }
+            if (result.idleExpiredCount > 0) {
+              details.push(`${result.idleExpiredCount} sessão(ões) inativa(s) encerrada(s)`);
+            }
+            const isCustom =
+              result.user.sessionIdleTimeoutMinutes !== null ||
+              result.user.maxConcurrentSessions !== null;
+            setNotice({
+              kind: 'ok',
+              text: `Regra de sessão de "${result.user.username}" atualizada (${isCustom ? 'Personalizado' : 'Padrão global'}: ${formatIdleLabel(eff.idleTimeoutMinutes)} · ${formatConcurrentLabel(eff.maxConcurrentSessions)}).${details.length > 0 ? ` ${details.join(' e ')}.` : ''}`,
+            });
+            setSessionPolicyUser(null);
+            void loadRbac();
+            if (currentUser?.id === result.user.id) {
+              void refreshUser({ backgroundSync: true });
+            }
+          }}
+        />
       )}
     </div>
   );

@@ -1,15 +1,18 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Clock,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
   Moon,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sun,
+  X,
 } from 'lucide-react';
 import type { TwoFactorLoginChallenge } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
@@ -22,7 +25,8 @@ export function LoginView({
   darkMode: boolean;
   onToggleTheme: () => void;
 }) {
-  const { status, login, verifyTwoFactorLogin, setupInitialAdmin } = useAuth();
+  const { status, sessionNotice, clearSessionNotice, login, verifyTwoFactorLogin, setupInitialAdmin } =
+    useAuth();
   const isSetup = Boolean(status?.requiresInitialSetup);
 
   const [username, setUsername] = useState(isSetup ? 'admin' : '');
@@ -324,6 +328,37 @@ export function LoginView({
                       ? 'Nenhuma conta administrativa foi inicializada ainda. Defina o primeiro administrador para bloquear o bootstrap e liberar o painel.'
                       : 'Informe seu usuário e senha corporativos para acessar os módulos liberados ao seu perfil e grupo.'}
                   </p>
+
+                  {sessionNotice && !isSetup && (
+                    <div
+                      role="status"
+                      className="mt-5 flex items-start gap-2.5 rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-amber-800 dark:text-amber-200"
+                    >
+                      {sessionNotice.code === 'SESSION_IDLE_EXPIRED' ? (
+                        <Clock className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      ) : (
+                        <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-xs uppercase tracking-wide text-amber-900 dark:text-amber-100">
+                          {sessionNotice.code === 'SESSION_IDLE_EXPIRED'
+                            ? 'Sessão encerrada por inatividade'
+                            : sessionNotice.code === 'SESSION_LIMIT_EXCEEDED'
+                              ? 'Limite de sessões simultâneas atingido'
+                              : 'Sessão encerrada'}
+                        </div>
+                        <p className="mt-0.5 text-xs leading-relaxed">{sessionNotice.message}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={clearSessionNotice}
+                        aria-label="Fechar aviso"
+                        className="text-amber-700/70 hover:text-amber-900 dark:text-amber-300/70 dark:hover:text-amber-100 shrink-0"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
 
                   {error && (
                     <div

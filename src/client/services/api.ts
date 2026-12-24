@@ -1,12 +1,58 @@
 import { useEffect, useRef, useState } from 'react';
-import type { LogEntry } from '../../shared/types';
+import type { LogEntry, SessionTerminationCode } from '../../shared/types';
+
+export interface SessionTerminationNotice {
+  code: SessionTerminationCode;
+  message: string;
+}
+
+type SessionTerminationListener = (notice: SessionTerminationNotice) => void;
+const terminationListeners = new Set<SessionTerminationListener>();
+
+const SESSION_TERMINATION_CODES = new Set<string>([
+  'SESSION_IDLE_EXPIRED',
+  'SESSION_LIMIT_EXCEEDED',
+  'SESSION_EXPIRED',
+  'SESSION_REVOKED',
+]);
+
+export function subscribeSessionTermination(listener: SessionTerminationListener): () => void {
+  terminationListeners.add(listener);
+  return () => {
+    terminationListeners.delete(listener);
+  };
+}
+
+function emitSessionTerminationIfNeeded(
+  status: number,
+  hadToken: boolean,
+  code?: string,
+  message?: string
+): void {
+  if (status !== 401 || !hadToken) return;
+  const resolvedCode: SessionTerminationCode =
+    code && SESSION_TERMINATION_CODES.has(code)
+      ? (code as SessionTerminationCode)
+      : 'SESSION_REVOKED';
+  const resolvedMessage =
+    message || 'Sua sessão foi encerrada. Faça login novamente para continuar.';
+  for (const listener of terminationListeners) {
+    try {
+      listener({ code: resolvedCode, message: resolvedMessage });
+    } catch {
+      // Ignore listener error
+    }
+  }
+}
 
 export class ApiError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -16,11 +62,15 @@ export async function apiRequest<T>(
     method?: string;
     token?: string | null;
     body?: unknown;
+    backgroundSync?: boolean;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
+  }
+  if (options.backgroundSync) {
+    headers['X-Background-Sync'] = '1';
   }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -34,13 +84,16 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     let message = `Erro HTTP ${res.status}`;
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { error?: string; code?: string };
       if (data?.error) message = data.error;
+      if (typeof data?.code === 'string') code = data.code;
     } catch {
       // Non-JSON error body
     }
-    throw new ApiError(message, res.status);
+    emitSessionTerminationIfNeeded(res.status, Boolean(options.token), code, message);
+    throw new ApiError(message, res.status, code);
   }
 
   return (await res.json()) as T;
@@ -79,13 +132,16 @@ export async function apiFetchBlob(
   });
   if (!res.ok) {
     let message = `Não foi possível abrir o arquivo (HTTP ${res.status})`;
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { error?: string; code?: string };
       if (data?.error) message = data.error;
+      if (typeof data?.code === 'string') code = data.code;
     } catch {
       // Non-JSON error body
     }
-    throw new ApiError(message, res.status);
+    emitSessionTerminationIfNeeded(res.status, Boolean(token), code, message);
+    throw new ApiError(message, res.status, code);
   }
   const blob = await res.blob();
   const contentType = res.headers.get('content-type') || blob.type || 'application/octet-stream';
