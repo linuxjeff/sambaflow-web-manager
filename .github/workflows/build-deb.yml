@@ -20,10 +20,10 @@ jobs:
       release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
 
@@ -65,7 +65,7 @@ jobs:
           cat dist-deb/*.sha256
 
       - name: Upload .deb artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sambaguard-web-deb
           path: |
@@ -81,7 +81,7 @@ jobs:
       image: debian:13
     steps:
       - name: Download .deb artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sambaguard-web-deb
           path: ./pkg
@@ -146,7 +146,7 @@ jobs:
       image: ubuntu:26.04
     steps:
       - name: Download .deb artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sambaguard-web-deb
           path: ./pkg
@@ -210,19 +210,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download .deb artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sambaguard-web-deb
           path: ./dist-deb
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-deb.outputs.release_tag }}
           name: SambaGuard ${{ needs.build-deb.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
           make_latest: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist-deb/*.deb
             dist-deb/*.sha256
