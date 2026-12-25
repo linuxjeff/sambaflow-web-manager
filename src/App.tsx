@@ -30,6 +30,11 @@ const AccessControlView = lazy(() =>
     default: m.AccessControlView,
   }))
 );
+const BackupRestoreView = lazy(() =>
+  import('./client/components/backup/BackupRestoreView').then((m) => ({
+    default: m.BackupRestoreView,
+  }))
+);
 const SystemSettingsView = lazy(() =>
   import('./client/components/settings/SystemSettingsView').then((m) => ({
     default: m.SystemSettingsView,
@@ -134,6 +139,7 @@ function WorkspaceApp() {
       case 'logs':
         return hasPermission('logs:read');
       case 'rbac':
+      case 'backup':
         return hasPermission('rbac:manage');
       case 'tls':
       case 'system-settings':
@@ -186,6 +192,7 @@ function WorkspaceApp() {
         {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
         {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
         {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
+        {effectiveSection === 'backup' && hasPermission('rbac:manage') && <BackupRestoreView />}
         {effectiveSection === 'tls' && hasPermission('service:control') && (
           <TlsCertificateView onOpenSettings={() => setSection('system-settings')} />
         )}

@@ -444,5 +444,174 @@ export interface ConnectionGuideInfo {
   }>;
 }
 
+export type BackupRemoteType = 'none' | 's3' | 'webdav' | 'folder' | 'http';
+export type BackupScheduleFrequency = 'daily' | 'weekly' | 'interval';
+
+export interface BackupInventory {
+  dbSizeBytes: number;
+  attachmentsSizeBytes: number;
+  attachmentsCount: number;
+  totalSizeBytes: number;
+  shareRootPath: string;
+  externalSharePaths: string[];
+  records: {
+    panelUsers: number;
+    profiles: number;
+    groups: number;
+    shares: number;
+    sambaUsers: number;
+    sambaGroups: number;
+    delegatedShares: number;
+    tlsFiles: number;
+  };
+  lastBackupAt: string | null;
+}
+
+export interface BackupS3PublicConfig {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  hasSecretAccessKey: boolean;
+  forcePathStyle: boolean;
+}
+
+export interface BackupWebDavPublicConfig {
+  url: string;
+  username: string;
+  hasPassword: boolean;
+}
+
+export interface BackupFolderPublicConfig {
+  path: string;
+}
+
+export interface BackupHttpPublicConfig {
+  url: string;
+  method: 'PUT' | 'POST';
+  hasBearerToken: boolean;
+}
+
+export interface BackupRemoteConfigPublic {
+  type: BackupRemoteType;
+  retentionCount: number;
+  includeShareFiles: boolean;
+  s3: BackupS3PublicConfig;
+  webdav: BackupWebDavPublicConfig;
+  folder: BackupFolderPublicConfig;
+  http: BackupHttpPublicConfig;
+  updatedAt: string | null;
+}
+
+export interface BackupScheduleConfigPublic {
+  enabled: boolean;
+  frequency: BackupScheduleFrequency;
+  timeOfDay: string; // "HH:MM"
+  daysOfWeek: number[]; // 0 (Dom) .. 6 (Sab)
+  intervalHours: number; // 1 .. 168
+  localRetentionCount: number; // 1 .. 100
+  includeShareFiles: boolean;
+  pushToRemote: boolean;
+  hasDefaultPassword: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface BackupLocalRecord {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  createdAt: string;
+  source: 'manual' | 'scheduled' | 'pre-restore';
+}
+
+export interface BackupHistoryEntry {
+  id: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  kind: 'manual-download' | 'local-copy' | 'remote-push' | 'scheduled' | 'restore';
+  destination: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  status: 'success' | 'error';
+  message: string;
+  triggeredBy: string;
+}
+
+export interface BackupManifestSummary {
+  formatVersion: number;
+  app: string;
+  createdAt: string;
+  legacy: boolean;
+  stateSha256: string;
+  hasSambaPassdb?: boolean;
+  counts: {
+    panelUsers: number;
+    profiles: number;
+    groups: number;
+    shares: number;
+    sambaUsers: number;
+    sambaGroups: number;
+    shareFiles: number;
+    tlsFiles: number;
+  };
+}
+
+export interface BackupInspectResult {
+  uploadId: string;
+  filename: string;
+  sizeBytes: number;
+  encrypted: boolean;
+  requiresPassword: boolean;
+  passwordError?: string;
+  manifest?: BackupManifestSummary;
+}
+
+export interface BackupRestoreOsSyncSummary {
+  mode: 'system' | 'sandbox';
+  groupsSynced: number;
+  usersSynced: number;
+  sambaPassdbRestored: boolean;
+  sharesSynced: number;
+  directoryPermissionsSynced: number;
+  systemSettingsApplied: boolean;
+  smbdReloaded: boolean;
+  portableSecretsMigrated: boolean;
+  restartRecommended: boolean;
+  targetProtocol: 'http' | 'https';
+  targetPort: number;
+}
+
+export interface BackupRestoreResult {
+  ok: true;
+  preservedCurrentUsers: boolean;
+  restoredCounts: {
+    panelUsers: number;
+    profiles: number;
+    groups: number;
+    shares: number;
+    sambaUsers: number;
+    sambaGroups: number;
+    shareFiles: number;
+    tlsFiles: number;
+  };
+  osSync: BackupRestoreOsSyncSummary;
+  warnings: string[];
+}
+
+export interface BackupOverviewResponse {
+  inventory: BackupInventory;
+  remote: BackupRemoteConfigPublic;
+  schedule: BackupScheduleConfigPublic;
+  localBackups: BackupLocalRecord[];
+  history: BackupHistoryEntry[];
+  hasEncryptionKeyEnv: boolean;
+}
+
+
 
 

@@ -360,6 +360,92 @@ EOF
   fi
 }
 
+validate_backup_tmp_file() {
+  local raw="${1:-}"
+  local allowed_root="/var/lib/sambaguard/backup-tmp"
+  [[ -n "$raw" ]] || die "Caminho temporario de backup vazio."
+  [[ "$raw" =~ ^/var/lib/sambaguard/backup-tmp/[a-zA-Z0-9._/-]+$ ]] || \
+    die "Caminho temporario de backup fora da pasta permitida."
+  [[ "$raw" != *".."* ]] || die "Caminho temporario de backup invalido."
+  [[ ! -L "$raw" ]] || die "Links simbolicos nao sao permitidos em arquivos de backup."
+
+  local parent_dir
+  parent_dir="$(dirname "$raw")"
+  [[ -d "$parent_dir" ]] || die "Diretorio pai temporario nao encontrado."
+  local resolved_root resolved_parent
+  resolved_root="$(realpath -e "$allowed_root" 2>/dev/null || true)"
+  resolved_parent="$(realpath -e "$parent_dir" 2>/dev/null || true)"
+  [[ -n "$resolved_root" && -n "$resolved_parent" ]] || \
+    die "Falha ao resolver caminho canonico da pasta temporaria de backup."
+  [[ "$resolved_parent" == "$resolved_root" || "$resolved_parent" == "$resolved_root"/* ]] || \
+    die "Diretorio pai fora de $allowed_root."
+}
+
+cmd_export_samba_passdb() {
+  local dest_file="${1:-}"
+  validate_backup_tmp_file "$dest_file"
+
+  if ! command -v pdbedit >/dev/null 2>&1; then
+    die "Utilitario pdbedit nao encontrado no sistema."
+  fi
+
+  umask 077
+  rm -f -- "$dest_file"
+  # Exporta hashes NT/LM portaveis do tdbsam (compativel entre versoes do Samba)
+  if ! pdbedit -e "smbpasswd:${dest_file}" >/dev/null 2>&1; then
+    : > "$dest_file"
+  fi
+  if [[ ! -f "$dest_file" ]]; then
+    : > "$dest_file"
+  fi
+  if id -u sambaguard >/dev/null 2>&1; then
+    chown sambaguard:sambaguard "$dest_file" || true
+  fi
+  chmod 0600 "$dest_file"
+}
+
+cmd_import_samba_passdb() {
+  local src_file="${1:-}"
+  validate_backup_tmp_file "$src_file"
+  [[ -f "$src_file" && ! -L "$src_file" ]] || die "Arquivo smbpasswd de origem nao encontrado."
+
+  if ! command -v pdbedit >/dev/null 2>&1; then
+    die "Utilitario pdbedit nao encontrado no sistema."
+  fi
+
+  umask 077
+  local sanitized_tmp
+  sanitized_tmp="$(mktemp /tmp/sambaguard-passdb-import.XXXXXX)"
+  trap 'rm -f -- "${sanitized_tmp:-}"' RETURN
+
+  local line uname uid field_count
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    uname="${line%%:*}"
+    # Validar estritamente nome UNIX e bloquear contas de sistema (UID < 1000) ou root
+    if [[ ! "$uname" =~ $UNIX_NAME_RE ]]; then
+      continue
+    fi
+    if ! id -u "$uname" >/dev/null 2>&1; then
+      continue
+    fi
+    uid="$(id -u "$uname")"
+    if [[ "$uid" -lt 1000 ]]; then
+      continue
+    fi
+    # Garantir formato smbpasswd (ao menos 6 campos separados por ':')
+    field_count="$(awk -F: '{print NF}' <<< "$line")"
+    if [[ "$field_count" -lt 6 ]]; then
+      continue
+    fi
+    printf '%s\n' "$line" >> "$sanitized_tmp"
+  done < "$src_file"
+
+  if [[ -s "$sanitized_tmp" ]]; then
+    pdbedit -i "smbpasswd:${sanitized_tmp}" >/dev/null
+  fi
+}
+
 cmd_restart_panel() {
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # Agenda reinicio assincrono para permitir envio da resposta HTTP antes de reiniciar
@@ -383,6 +469,8 @@ case "$SUBCMD" in
   chmod-chown)            cmd_chmod_chown "$@" ;;
   reload-smbd)            cmd_reload_smbd "$@" ;;
   apply-system-settings)  cmd_apply_system_settings "$@" ;;
+  export-samba-passdb)    cmd_export_samba_passdb "$@" ;;
+  import-samba-passdb)    cmd_import_samba_passdb "$@" ;;
   restart-panel)          cmd_restart_panel "$@" ;;
   *) die "Subcomando nao permitido: $SUBCMD" ;;
 esac

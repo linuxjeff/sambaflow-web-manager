@@ -9,10 +9,14 @@ export interface ServerConfig {
   mode: 'system' | 'sandbox';
   dataDir: string;
   tlsDir: string;
+  backupDir: string;
+  backupTempDir: string;
   smbConfPath: string;
   shareRootPath: string;
   logDirPath: string;
   sessionSecret: string;
+  backupEncryptionKey: string;
+  hasBackupEncryptionKeyEnv: boolean;
   adminUsernameEnv: string;
   adminPasswordEnv: string;
   mdnsHostnameEnv: string;
@@ -37,6 +41,8 @@ export function loadConfig(): ServerConfig {
   const requestedMode = (process.env.SAMBA_MODE || 'auto').toLowerCase();
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
   const tlsDir = path.join(dataDir, 'tls');
+  const backupDir = path.join(dataDir, 'backups');
+  const backupTempDir = path.join(dataDir, 'backup-tmp');
 
   const systemConf = process.env.SAMBA_CONF_PATH || '/etc/samba/smb.conf';
   const isSystem =
@@ -74,6 +80,8 @@ export function loadConfig(): ServerConfig {
   // Ensure local directories exist
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o750 });
   fs.mkdirSync(tlsDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(backupTempDir, { recursive: true, mode: 0o700 });
   if (mode === 'sandbox') {
     fs.mkdirSync(path.dirname(smbConfPath), { recursive: true, mode: 0o750 });
     fs.mkdirSync(shareRootPath, { recursive: true, mode: 0o755 });
@@ -85,6 +93,10 @@ export function loadConfig(): ServerConfig {
       ? process.env.SESSION_SECRET.trim()
       : crypto.randomBytes(32).toString('hex');
 
+  const envBackupKey = (process.env.BACKUP_ENCRYPTION_KEY || '').trim();
+  const hasBackupEncryptionKeyEnv = envBackupKey.length >= 16;
+  const backupEncryptionKey = hasBackupEncryptionKeyEnv ? envBackupKey : sessionSecret;
+
   return {
     port,
     httpsPort,
@@ -92,10 +104,14 @@ export function loadConfig(): ServerConfig {
     mode,
     dataDir,
     tlsDir,
+    backupDir,
+    backupTempDir,
     smbConfPath,
     shareRootPath,
     logDirPath,
     sessionSecret,
+    backupEncryptionKey,
+    hasBackupEncryptionKeyEnv,
     adminUsernameEnv: (process.env.ADMIN_USERNAME || 'admin').trim(),
     adminPasswordEnv: (process.env.ADMIN_PASSWORD || '').trim(),
     mdnsHostnameEnv: (process.env.APP_MDNS_HOSTNAME || '').trim(),

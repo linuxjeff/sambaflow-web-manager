@@ -365,6 +365,54 @@ export async function schedulePanelRestart(actor?: string): Promise<ProvisionRes
   }
 }
 
+export async function exportOsSambaPassdb(
+  destFilePath: string,
+  actor?: string
+): Promise<ProvisionResult & { exported: boolean }> {
+  if (serverConfig.mode !== 'system') {
+    return { ok: true, exported: false };
+  }
+  try {
+    await runSysHelper(['export-samba-passdb', destFilePath]);
+    return { ok: true, exported: fs.existsSync(destFilePath) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro desconhecido';
+    return {
+      ok: false,
+      exported: false,
+      warning: recordProvisionWarning(
+        'os.passdb_export_warning',
+        actor,
+        `Não foi possível exportar o banco de senhas Samba (pdbedit): ${msg}`
+      ),
+    };
+  }
+}
+
+export async function importOsSambaPassdb(
+  srcFilePath: string,
+  actor?: string
+): Promise<ProvisionResult & { imported: boolean }> {
+  if (serverConfig.mode !== 'system') {
+    return { ok: true, imported: false };
+  }
+  try {
+    await runSysHelper(['import-samba-passdb', srcFilePath]);
+    return { ok: true, imported: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro desconhecido';
+    return {
+      ok: false,
+      imported: false,
+      warning: recordProvisionWarning(
+        'os.passdb_import_warning',
+        actor,
+        `Não foi possível importar as senhas SMB (pdbedit): ${msg}`
+      ),
+    };
+  }
+}
+
 export async function detectAvahiStatus(): Promise<{ installed: boolean; active: boolean }> {
   if (serverConfig.mode !== 'system') {
     return { installed: true, active: true };

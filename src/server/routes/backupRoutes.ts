@@ -1,0 +1,686 @@
+import fs from 'node:fs';
+import express, { Router } from 'express';
+import type {
+  BackupOverviewResponse,
+  BackupRemoteType,
+  BackupScheduleFrequency,
+} from '../../shared/types.ts';
+import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
+import {
+  commitRestore,
+  consumeDownloadTicket,
+  createDownloadTicket,
+  createLocalBackupFile,
+  deleteRestoreUpload,
+  getBackupInventory,
+  getRestoreUploadStatus,
+  initRestoreUpload,
+  inspectRestoreUpload,
+  runRemotePushBackup,
+  streamBackupArchiveToWritable,
+  writeRestoreChunk,
+} from '../backup/backupEngine.ts';
+import {
+  appendBackupHistory,
+  deleteLocalBackup,
+  getDefaultBackupPassword,
+  listLocalBackups,
+  loadBackupConfig,
+  loadBackupHistory,
+  resolveLocalBackupPath,
+  toPublicRemoteConfig,
+  toPublicScheduleConfig,
+  updateBackupConfig,
+  type StoredRemoteConfig,
+} from '../backup/backupStorage.ts';
+import {
+  assertSafeExternalUrl,
+  testRemoteDestination,
+  validateFolderDestinationPath,
+} from '../backup/remoteTransport.ts';
+import { BackupDecryptionError, encryptStoredSecret } from '../backup/streamCrypto.ts';
+import { serverConfig } from '../config.ts';
+import { logEngine } from '../samba/logWatcher.ts';
+
+export const backupRouter = Router();
+
+const ALLOWED_REMOTE_TYPES = new Set<BackupRemoteType>(['none', 's3', 'webdav', 'folder', 'http']);
+const ALLOWED_FREQUENCIES = new Set<BackupScheduleFrequency>(['daily', 'weekly', 'interval']);
+const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+// --- 1. Native Streaming Download via Short-Lived Single-Use Ticket (no session token in URL) ---
+
+backupRouter.get('/download/:ticket', async (req, res) => {
+  const ticket = consumeDownloadTicket(String(req.params.ticket || ''));
+  if (!ticket) {
+    res.status(401).json({
+      error: 'Ticket de download inválido, expirado ou já utilizado. Solicite um novo download.',
+    });
+    return;
+  }
+
+  const safeHeaderFilename = ticket.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeHeaderFilename}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const startedAt = new Date();
+
+  if (ticket.mode === 'local' && ticket.localBackupId) {
+    try {
+      const fullPath = resolveLocalBackupPath(ticket.localBackupId);
+      const stat = await fs.promises.stat(fullPath);
+      res.setHeader('Content-Length', String(stat.size));
+      const rs = fs.createReadStream(fullPath, { highWaterMark: 64 * 1024 });
+      rs.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Erro ao ler cópia local para download.' });
+        } else {
+          res.end();
+        }
+      });
+      rs.pipe(res);
+      logEngine.record({
+        source: 'panel',
+        level: 'audit',
+        username: ticket.username,
+        action: 'backup.local_downloaded',
+        message: `Cópia local "${ticket.filename}" baixada pelo administrador.`,
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(404).json({
+          error: err instanceof Error ? err.message : 'Cópia local não encontrada.',
+        });
+      }
+    }
+    return;
+  }
+
+  // Streaming backup directly into HTTP response without buffering full ZIP in RAM
+  try {
+    const { bytesWritten } = await streamBackupArchiveToWritable(res, {
+      encrypt: ticket.encrypt,
+      password: ticket.password || undefined,
+      includeShareFiles: ticket.includeShareFiles,
+    });
+
+    const finishedAt = new Date();
+    appendBackupHistory({
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      kind: 'manual-download',
+      destination: `Download navegador (${ticket.filename})`,
+      sizeBytes: bytesWritten,
+      encrypted: ticket.encrypt,
+      status: 'success',
+      message: `Backup manual em streaming concluído (${ticket.encrypt ? 'AES-256-GCM' : 'ZIP sem criptografia'}).`,
+      triggeredBy: ticket.username,
+    });
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: ticket.username,
+      action: 'backup.manual_downloaded',
+      message: `Backup em streaming baixado (${ticket.filename}, ${bytesWritten} bytes, ${ticket.encrypt ? 'criptografado' : 'sem criptografia'}).`,
+    });
+  } catch (err) {
+    const finishedAt = new Date();
+    appendBackupHistory({
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      kind: 'manual-download',
+      destination: 'Download navegador',
+      sizeBytes: 0,
+      encrypted: ticket.encrypt,
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Erro durante geração em streaming do backup.',
+      triggeredBy: ticket.username,
+    });
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erro ao gerar backup em streaming.',
+      });
+    } else {
+      res.destroy();
+    }
+  }
+});
+
+// --- All administrative backup routes below require authentication + rbac:manage ---
+backupRouter.use(requireAuth, requirePermission('rbac:manage'));
+
+backupRouter.get('/overview', (_req, res) => {
+  const cfg = loadBackupConfig();
+  const payload: BackupOverviewResponse = {
+    inventory: getBackupInventory(),
+    remote: toPublicRemoteConfig(cfg.remote),
+    schedule: toPublicScheduleConfig(cfg.schedule),
+    localBackups: listLocalBackups(),
+    history: loadBackupHistory(),
+    hasEncryptionKeyEnv: serverConfig.hasBackupEncryptionKeyEnv,
+  };
+  res.json(payload);
+});
+
+backupRouter.post('/download-ticket', (req: AuthedRequest, res) => {
+  try {
+    const mode: 'stream' | 'local' = req.body?.mode === 'local' ? 'local' : 'stream';
+    const encrypt = Boolean(req.body?.encrypt);
+    const useDefaultPassword = Boolean(req.body?.useDefaultPassword);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const includeShareFiles = req.body?.includeShareFiles !== false;
+    const localBackupId =
+      typeof req.body?.localBackupId === 'string' ? req.body.localBackupId : undefined;
+
+    const issued = createDownloadTicket({
+      userId: req.user!.id,
+      username: req.user!.username,
+      mode,
+      encrypt,
+      password,
+      useDefaultPassword,
+      includeShareFiles,
+      localBackupId,
+    });
+
+    res.json({
+      ...issued,
+      downloadUrl: `/api/backup/download/${issued.ticket}`,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Não foi possível emitir o ticket de download.',
+    });
+  }
+});
+
+// --- 2. Chunked Restore Upload & Validation ---
+
+backupRouter.post('/restore/init', async (req: AuthedRequest, res) => {
+  try {
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename : 'backup.zip';
+    const totalSize = Number(req.body?.totalSize);
+    const result = await initRestoreUpload({
+      ownerUserId: req.user!.id,
+      filename,
+      totalSize,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Falha ao iniciar envio de restauração.',
+    });
+  }
+});
+
+backupRouter.get('/restore/status/:uploadId', (req: AuthedRequest, res) => {
+  const status = getRestoreUploadStatus(String(req.params.uploadId || ''), req.user!.id);
+  if (!status) {
+    res.status(404).json({ error: 'Sessão de envio não encontrada ou expirada.' });
+    return;
+  }
+  res.json(status);
+});
+
+backupRouter.put(
+  '/restore/chunk/:uploadId',
+  express.raw({ type: 'application/octet-stream', limit: '17mb' }),
+  async (req: AuthedRequest, res) => {
+    try {
+      const uploadId = String(req.params.uploadId || '');
+      const offset = Number(req.headers['x-chunk-offset']);
+      const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const result = await writeRestoreChunk({
+        uploadId,
+        ownerUserId: req.user!.id,
+        offset,
+        data,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Falha ao gravar bloco da restauração.',
+      });
+    }
+  }
+);
+
+backupRouter.post('/restore/inspect/:uploadId', async (req: AuthedRequest, res) => {
+  try {
+    const uploadId = String(req.params.uploadId || '');
+    const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
+    const result = await inspectRestoreUpload({
+      uploadId,
+      ownerUserId: req.user!.id,
+      password,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Falha ao inspecionar arquivo de backup.',
+    });
+  }
+});
+
+backupRouter.post('/restore/commit/:uploadId', async (req: AuthedRequest, res) => {
+  try {
+    const uploadId = String(req.params.uploadId || '');
+    const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
+    const preserveCurrentUsers = req.body?.preserveCurrentUsers !== false;
+    const result = await commitRestore({
+      uploadId,
+      password,
+      preserveCurrentUsers,
+      currentUser: req.user!,
+      currentSessionTokenId: req.sessionTokenId,
+    });
+    res.json(result);
+  } catch (err) {
+    const status = err instanceof BackupDecryptionError ? 422 : 400;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Falha ao restaurar o backup.',
+      code: err instanceof BackupDecryptionError ? err.code : undefined,
+    });
+  }
+});
+
+backupRouter.delete('/restore/:uploadId', async (req: AuthedRequest, res) => {
+  await deleteRestoreUpload(String(req.params.uploadId || ''), req.user!.id);
+  res.json({ ok: true });
+});
+
+// --- 3. Remote Destinations (S3, WebDAV, Folder, HTTP) ---
+
+async function buildMergedRemoteConfig(
+  current: StoredRemoteConfig,
+  body: Record<string, unknown>
+): Promise<{
+  next: StoredRemoteConfig;
+  rawOverrides: {
+    s3SecretAccessKey?: string;
+    webdavPassword?: string;
+    httpBearerToken?: string;
+  };
+}> {
+  const type = String(body?.type ?? current.type) as BackupRemoteType;
+  if (!ALLOWED_REMOTE_TYPES.has(type)) {
+    throw new Error('Tipo de destino remoto inválido.');
+  }
+
+  const retentionCount = Number(body?.retentionCount ?? current.retentionCount);
+  if (!Number.isInteger(retentionCount) || retentionCount < 1 || retentionCount > 100) {
+    throw new Error('Retenção remota deve ser um número inteiro entre 1 e 100 cópias.');
+  }
+
+  const includeShareFiles =
+    body?.includeShareFiles !== undefined
+      ? Boolean(body.includeShareFiles)
+      : current.includeShareFiles;
+
+  const s3In = (body?.s3 && typeof body.s3 === 'object' ? body.s3 : {}) as Record<string, unknown>;
+  const webdavIn = (
+    body?.webdav && typeof body.webdav === 'object' ? body.webdav : {}
+  ) as Record<string, unknown>;
+  const folderIn = (
+    body?.folder && typeof body.folder === 'object' ? body.folder : {}
+  ) as Record<string, unknown>;
+  const httpIn = (
+    body?.http && typeof body.http === 'object' ? body.http : {}
+  ) as Record<string, unknown>;
+
+  const next: StoredRemoteConfig = {
+    type,
+    retentionCount,
+    includeShareFiles,
+    s3: {
+      endpoint: String(s3In.endpoint ?? current.s3.endpoint ?? '').trim(),
+      region: String(s3In.region ?? current.s3.region ?? 'us-east-1').trim() || 'us-east-1',
+      bucket: String(s3In.bucket ?? current.s3.bucket ?? '').trim(),
+      prefix: String(s3In.prefix ?? current.s3.prefix ?? '').trim(),
+      accessKeyId: String(s3In.accessKeyId ?? current.s3.accessKeyId ?? '').trim(),
+      secretAccessKeyEnc: current.s3.secretAccessKeyEnc,
+      forcePathStyle:
+        s3In.forcePathStyle !== undefined
+          ? Boolean(s3In.forcePathStyle)
+          : current.s3.forcePathStyle,
+    },
+    webdav: {
+      url: String(webdavIn.url ?? current.webdav.url ?? '').trim(),
+      username: String(webdavIn.username ?? current.webdav.username ?? '').trim(),
+      passwordEnc: current.webdav.passwordEnc,
+    },
+    folder: {
+      path: String(folderIn.path ?? current.folder.path ?? '').trim(),
+    },
+    http: {
+      url: String(httpIn.url ?? current.http.url ?? '').trim(),
+      method: httpIn.method === 'POST' ? 'POST' : httpIn.method === 'PUT' ? 'PUT' : current.http.method,
+      bearerTokenEnc: current.http.bearerTokenEnc,
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  const rawOverrides: {
+    s3SecretAccessKey?: string;
+    webdavPassword?: string;
+    httpBearerToken?: string;
+  } = {};
+
+  if (typeof s3In.secretAccessKey === 'string' && s3In.secretAccessKey.length > 0) {
+    next.s3.secretAccessKeyEnc = encryptStoredSecret(s3In.secretAccessKey);
+    rawOverrides.s3SecretAccessKey = s3In.secretAccessKey;
+  } else if (s3In.clearSecretAccessKey === true) {
+    next.s3.secretAccessKeyEnc = '';
+  }
+
+  if (typeof webdavIn.password === 'string' && webdavIn.password.length > 0) {
+    next.webdav.passwordEnc = encryptStoredSecret(webdavIn.password);
+    rawOverrides.webdavPassword = webdavIn.password;
+  } else if (webdavIn.clearPassword === true) {
+    next.webdav.passwordEnc = '';
+  }
+
+  if (typeof httpIn.bearerToken === 'string' && httpIn.bearerToken.length > 0) {
+    next.http.bearerTokenEnc = encryptStoredSecret(httpIn.bearerToken);
+    rawOverrides.httpBearerToken = httpIn.bearerToken;
+  } else if (httpIn.clearBearerToken === true) {
+    next.http.bearerTokenEnc = '';
+  }
+
+  // Validate active destination parameters strictly (including SSRF guard for external URLs)
+  if (type === 's3') {
+    if (!next.s3.bucket) throw new Error('Informe o nome do bucket S3.');
+    if (!next.s3.accessKeyId) throw new Error('Informe o Access Key ID S3.');
+    if (next.s3.endpoint) {
+      await assertSafeExternalUrl(next.s3.endpoint);
+    }
+  } else if (type === 'webdav') {
+    await assertSafeExternalUrl(next.webdav.url);
+  } else if (type === 'folder') {
+    next.folder.path = validateFolderDestinationPath(next.folder.path);
+  } else if (type === 'http') {
+    await assertSafeExternalUrl(next.http.url);
+  }
+
+  return { next, rawOverrides };
+}
+
+backupRouter.put('/remote', async (req: AuthedRequest, res) => {
+  try {
+    const current = loadBackupConfig().remote;
+    const { next } = await buildMergedRemoteConfig(current, req.body ?? {});
+
+    const updated = updateBackupConfig((draft) => {
+      draft.remote = next;
+    });
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: req.user!.username,
+      action: 'backup.remote_config_updated',
+      message: `Destino remoto de backup atualizado: tipo="${next.type}", retenção=${next.retentionCount}.`,
+    });
+
+    res.json({ remote: toPublicRemoteConfig(updated.remote) });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Configuração de destino remoto inválida.',
+    });
+  }
+});
+
+backupRouter.post('/remote/test', async (req: AuthedRequest, res) => {
+  try {
+    const current = loadBackupConfig().remote;
+    const hasDraft = req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0;
+    let target = current;
+    let overrides: {
+      s3SecretAccessKey?: string;
+      webdavPassword?: string;
+      httpBearerToken?: string;
+    } = {};
+
+    if (hasDraft) {
+      const merged = await buildMergedRemoteConfig(current, req.body);
+      target = merged.next;
+      overrides = merged.rawOverrides;
+    }
+
+    const message = await testRemoteDestination(target, overrides);
+    res.json({ ok: true, message });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Falha ao testar conexão com destino remoto.',
+    });
+  }
+});
+
+backupRouter.post('/remote/push', async (req: AuthedRequest, res) => {
+  try {
+    const passwordOverride =
+      typeof req.body?.password === 'string' && req.body.password.length > 0
+        ? req.body.password
+        : undefined;
+    const useDefaultPassword = req.body?.useDefaultPassword !== false;
+    const includeShareFiles =
+      req.body?.includeShareFiles !== undefined ? Boolean(req.body.includeShareFiles) : undefined;
+
+    const result = await runRemotePushBackup({
+      triggeredBy: req.user!.username,
+      passwordOverride,
+      useDefaultPassword,
+      includeShareFiles,
+    });
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Falha ao enviar backup para o destino remoto.',
+    });
+  }
+});
+
+// --- 4. Automatic Schedule & Local Copies ---
+
+backupRouter.put('/schedule', (req: AuthedRequest, res) => {
+  try {
+    const current = loadBackupConfig().schedule;
+    const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : current.enabled;
+    const frequency = String(req.body?.frequency ?? current.frequency) as BackupScheduleFrequency;
+    if (!ALLOWED_FREQUENCIES.has(frequency)) {
+      res.status(400).json({ error: 'Frequência de agendamento inválida.' });
+      return;
+    }
+
+    const timeOfDay = String(req.body?.timeOfDay ?? current.timeOfDay).trim();
+    if (!TIME_RE.test(timeOfDay)) {
+      res.status(400).json({ error: 'Horário inválido. Utilize o formato HH:MM (ex.: 02:30).' });
+      return;
+    }
+
+    const rawDays: unknown[] = Array.isArray(req.body?.daysOfWeek)
+      ? req.body.daysOfWeek
+      : current.daysOfWeek;
+    const parsedDays: number[] = rawDays
+      .map((val) => Number(val))
+      .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+    const daysOfWeek: number[] = Array.from(new Set<number>(parsedDays)).sort((a, b) => a - b);
+    if (frequency === 'weekly' && daysOfWeek.length === 0) {
+      res.status(400).json({ error: 'Selecione pelo menos um dia da semana para o backup semanal.' });
+      return;
+    }
+
+    const intervalHours = Number(req.body?.intervalHours ?? current.intervalHours);
+    if (!Number.isInteger(intervalHours) || intervalHours < 1 || intervalHours > 168) {
+      res.status(400).json({ error: 'Intervalo deve ser um número inteiro entre 1 e 168 horas.' });
+      return;
+    }
+
+    const localRetentionCount = Number(req.body?.localRetentionCount ?? current.localRetentionCount);
+    if (!Number.isInteger(localRetentionCount) || localRetentionCount < 1 || localRetentionCount > 100) {
+      res.status(400).json({ error: 'Retenção local deve ser um inteiro entre 1 e 100 cópias.' });
+      return;
+    }
+
+    const includeShareFiles =
+      req.body?.includeShareFiles !== undefined
+        ? Boolean(req.body.includeShareFiles)
+        : current.includeShareFiles;
+    const pushToRemote =
+      req.body?.pushToRemote !== undefined ? Boolean(req.body.pushToRemote) : current.pushToRemote;
+
+    let defaultPasswordEnc = current.defaultPasswordEnc;
+    if (req.body?.clearDefaultPassword === true) {
+      defaultPasswordEnc = '';
+    } else if (typeof req.body?.defaultPassword === 'string' && req.body.defaultPassword.length > 0) {
+      if (req.body.defaultPassword.length < 4) {
+        res.status(400).json({
+          error: 'A senha padrão de criptografia deve ter pelo menos 4 caracteres.',
+        });
+        return;
+      }
+      defaultPasswordEnc = encryptStoredSecret(req.body.defaultPassword);
+    }
+
+    const updated = updateBackupConfig((draft) => {
+      draft.schedule = {
+        ...draft.schedule,
+        enabled,
+        frequency,
+        timeOfDay,
+        daysOfWeek,
+        intervalHours,
+        localRetentionCount,
+        includeShareFiles,
+        pushToRemote,
+        defaultPasswordEnc,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: req.user!.username,
+      action: 'backup.schedule_updated',
+      message: `Agendamento de backup atualizado: ${enabled ? `ativo (${frequency})` : 'desativado'}, retenção local=${localRetentionCount}.`,
+    });
+
+    res.json({ schedule: toPublicScheduleConfig(updated.schedule) });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Erro ao salvar agendamento de backup.',
+    });
+  }
+});
+
+backupRouter.post('/local/run', async (req: AuthedRequest, res) => {
+  try {
+    const cfg = loadBackupConfig();
+    const useDefaultPassword = req.body?.useDefaultPassword !== false;
+    const manualPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const encryptRequested =
+      req.body?.encrypt !== undefined
+        ? Boolean(req.body.encrypt)
+        : Boolean(manualPassword || getDefaultBackupPassword());
+
+    let password = '';
+    if (encryptRequested) {
+      password = manualPassword || (useDefaultPassword ? getDefaultBackupPassword() : '');
+      if (password.length < 4) {
+        res.status(400).json({
+          error:
+            'Informe uma senha com pelo menos 4 caracteres ou configure uma senha padrão de criptografia.',
+        });
+        return;
+      }
+    }
+
+    const includeShareFiles =
+      req.body?.includeShareFiles !== undefined
+        ? Boolean(req.body.includeShareFiles)
+        : cfg.schedule.includeShareFiles;
+
+    const { record } = await createLocalBackupFile({
+      source: 'manual',
+      encrypt: encryptRequested,
+      password: password || undefined,
+      includeShareFiles,
+      triggeredBy: req.user!.username,
+      retentionCount: cfg.schedule.localRetentionCount,
+      recordHistory: true,
+    });
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: req.user!.username,
+      action: 'backup.local_created',
+      message: `Cópia local de backup criada: "${record.filename}" (${record.sizeBytes} bytes).`,
+    });
+
+    res.status(201).json({
+      record,
+      localBackups: listLocalBackups(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Falha ao gerar cópia local de backup.',
+    });
+  }
+});
+
+backupRouter.post('/local/:id/restore', async (req: AuthedRequest, res) => {
+  try {
+    const localBackupId = String(req.params.id || '');
+    const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
+    const preserveCurrentUsers = req.body?.preserveCurrentUsers !== false;
+
+    const result = await commitRestore({
+      localBackupId,
+      password,
+      preserveCurrentUsers,
+      currentUser: req.user!,
+      currentSessionTokenId: req.sessionTokenId,
+    });
+
+    res.json(result);
+  } catch (err) {
+    const status = err instanceof BackupDecryptionError ? 422 : 400;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'Falha ao restaurar cópia local.',
+      code: err instanceof BackupDecryptionError ? err.code : undefined,
+    });
+  }
+});
+
+backupRouter.delete('/local/:id', (req: AuthedRequest, res) => {
+  try {
+    const id = String(req.params.id || '');
+    const deleted = deleteLocalBackup(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Cópia local não encontrada.' });
+      return;
+    }
+
+    logEngine.record({
+      source: 'panel',
+      level: 'audit',
+      username: req.user!.username,
+      action: 'backup.local_deleted',
+      message: `Cópia local "${id}" excluída do servidor.`,
+    });
+
+    res.json({ ok: true, localBackups: listLocalBackups() });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Não foi possível excluir a cópia local.',
+    });
+  }
+});

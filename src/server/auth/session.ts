@@ -232,6 +232,15 @@ export function getEffectiveSessionPolicyForUser(
   );
 }
 
+export function rebindSessionUser(tokenId: string | undefined, userId: string): void {
+  if (!tokenId) return;
+  const session = activeSessions.get(tokenId);
+  if (!session) return;
+  session.userId = userId;
+  session.lastActivityAt = Date.now();
+  persistSessionsNow();
+}
+
 function recordTerminationReason(tokenId: string, code: SessionTerminationCode): void {
   const now = Date.now();
   terminatedReasons.set(tokenId, {

@@ -9,12 +9,14 @@ import { serverConfig } from './src/server/config.ts';
 import { startSessionSweepScheduler, stopSessionSweepScheduler } from './src/server/auth/session.ts';
 import { stateStore } from './src/server/db/store.ts';
 import { authRouter } from './src/server/routes/authRoutes.ts';
+import { backupRouter } from './src/server/routes/backupRoutes.ts';
 import { directoriesRouter } from './src/server/routes/directoriesRoutes.ts';
 import { filesRouter } from './src/server/routes/filesRoutes.ts';
 import { logsAndSystemRouter } from './src/server/routes/logsAndSystemRoutes.ts';
 import { rbacRouter } from './src/server/routes/rbacRoutes.ts';
 import { sambaUsersRouter } from './src/server/routes/sambaUsersRoutes.ts';
 import { sharesRouter } from './src/server/routes/sharesRoutes.ts';
+import { startBackupScheduler, stopBackupScheduler } from './src/server/backup/backupScheduler.ts';
 import { startShareExpirationScheduler } from './src/server/samba/delegationManager.ts';
 import { logEngine } from './src/server/samba/logWatcher.ts';
 import { initializeSmbConfOnBoot } from './src/server/samba/systemAdapter.ts';
@@ -46,6 +48,7 @@ async function bootstrap(): Promise<void> {
   initializeSmbConfOnBoot();
   startShareExpirationScheduler();
   startSessionSweepScheduler();
+  startBackupScheduler();
 
   const isProd = process.env.NODE_ENV === 'production';
   const state = stateStore.get();
@@ -114,6 +117,7 @@ async function bootstrap(): Promise<void> {
 
   // Modular API routes
   app.use('/api/auth', authRouter);
+  app.use('/api/backup', backupRouter);
   app.use('/api/rbac', rbacRouter);
   app.use('/api/shares', sharesRouter);
   app.use('/api/directories', directoriesRouter);
@@ -252,6 +256,11 @@ async function bootstrap(): Promise<void> {
       stopSessionSweepScheduler();
     } catch {
       // Best-effort session persistence cleanup
+    }
+    try {
+      stopBackupScheduler();
+    } catch {
+      // Best-effort backup scheduler cleanup
     }
     try {
       logEngine.shutdown();

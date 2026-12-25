@@ -21,6 +21,7 @@ case "$1" in
     # 2. Preparar diretorios de estado, certificados TLS, configuracao, logs e raiz de compartilhamentos
     install -d -o sambaguard -g sambaguard -m 0750 /var/lib/sambaguard
     install -d -o sambaguard -g sambaguard -m 0700 /var/lib/sambaguard/tls
+    install -d -o sambaguard -g sambaguard -m 0700 /var/lib/sambaguard/backups
     chown -R sambaguard:sambaguard /var/lib/sambaguard
     install -d -o root -g sambaguard -m 0750 /etc/sambaguard
     install -d -o root -g sambashare -m 2775 /srv/samba
@@ -39,7 +40,7 @@ case "$1" in
       setfacl -m u:sambaguard:rwx /srv/samba || true
     fi
 
-    # 4. Garantir arquivo de ambiente com SESSION_SECRET criptografico unico e portas padrao
+    # 4. Garantir arquivo de ambiente com SESSION_SECRET e BACKUP_ENCRYPTION_KEY criptograficos unicos
     ENV_FILE="/etc/sambaguard/sambaguard.env"
     if [ ! -f "$ENV_FILE" ]; then
       cp /usr/share/sambaguard-web/sambaguard.env.default "$ENV_FILE"
@@ -59,6 +60,14 @@ case "$1" in
         sed -i "s|^SESSION_SECRET=.*|SESSION_SECRET=${GENERATED_SECRET}|" "$ENV_FILE"
       else
         printf '\nSESSION_SECRET=%s\n' "$GENERATED_SECRET" >> "$ENV_FILE"
+      fi
+    fi
+    if ! grep -q '^BACKUP_ENCRYPTION_KEY=.\+' "$ENV_FILE"; then
+      GENERATED_BACKUP_KEY="$(openssl rand -hex 32)"
+      if grep -q '^BACKUP_ENCRYPTION_KEY=' "$ENV_FILE"; then
+        sed -i "s|^BACKUP_ENCRYPTION_KEY=.*|BACKUP_ENCRYPTION_KEY=${GENERATED_BACKUP_KEY}|" "$ENV_FILE"
+      else
+        printf 'BACKUP_ENCRYPTION_KEY=%s\n' "$GENERATED_BACKUP_KEY" >> "$ENV_FILE"
       fi
     fi
     chown sambaguard:sambaguard "$ENV_FILE"

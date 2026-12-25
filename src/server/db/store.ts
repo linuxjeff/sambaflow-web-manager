@@ -417,6 +417,14 @@ class StateStore {
     this.state = draft;
     return this.state;
   }
+
+  public replaceState(nextState: PersistedState): PersistedState {
+    const cloned = structuredClone(nextState);
+    this.migrateState(cloned);
+    this.persist(cloned);
+    this.state = cloned;
+    return this.state;
+  }
 }
 
 export const stateStore = new StateStore();
