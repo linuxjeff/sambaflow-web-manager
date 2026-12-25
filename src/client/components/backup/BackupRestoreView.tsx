@@ -191,6 +191,11 @@ export function BackupRestoreView() {
   const [remoteTesting, setRemoteTesting] = useState(false);
   const [remoteSaving, setRemoteSaving] = useState(false);
   const [remotePushing, setRemotePushing] = useState(false);
+  const [remoteActionFeedback, setRemoteActionFeedback] = useState<{
+    kind: 'info' | 'ok' | 'err';
+    text: string;
+    at: string;
+  } | null>(null);
 
   // --- Schedule & Local Copies State ---
   const [schedEnabled, setSchedEnabled] = useState(false);
@@ -644,11 +649,23 @@ export function BackupRestoreView() {
     },
   });
 
+  const nowTimeLabel = () =>
+    new Date().toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+
   const handleSaveRemote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
     setFeedback(null);
     setRemoteSaving(true);
+    setRemoteActionFeedback({
+      kind: 'info',
+      text: 'Salvando configuração do destino remoto...',
+      at: nowTimeLabel(),
+    });
     try {
       await apiRequest('/api/backup/remote', {
         method: 'PUT',
@@ -668,34 +685,48 @@ export function BackupRestoreView() {
       setS3SecretKey('');
       setWdPassword('');
       setHttpToken('');
-      setFeedback({ kind: 'ok', text: 'Destino remoto salvo com segurança no servidor.' });
+      const okMsg = 'Destino remoto salvo com segurança no servidor.';
+      setFeedback({ kind: 'ok', text: okMsg });
+      setRemoteActionFeedback({ kind: 'ok', text: okMsg, at: nowTimeLabel() });
       await loadOverview();
     } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao salvar destino remoto.',
-      });
+      const errMsg = err instanceof Error ? err.message : 'Erro ao salvar destino remoto.';
+      setFeedback({ kind: 'err', text: errMsg });
+      setRemoteActionFeedback({ kind: 'err', text: errMsg, at: nowTimeLabel() });
     } finally {
       setRemoteSaving(false);
     }
   };
 
   const handleTestRemote = async () => {
-    if (!token) return;
+    if (!token) {
+      setRemoteActionFeedback({
+        kind: 'err',
+        text: 'Sessão expirada. Faça login novamente para testar a conexão.',
+        at: nowTimeLabel(),
+      });
+      return;
+    }
     setFeedback(null);
     setRemoteTesting(true);
+    setRemoteActionFeedback({
+      kind: 'info',
+      text: 'Testando conexão com o destino remoto...',
+      at: nowTimeLabel(),
+    });
     try {
       const res = await apiRequest<{ ok: boolean; message: string }>('/api/backup/remote/test', {
         method: 'POST',
         token,
         body: buildRemotePayload(),
       });
-      setFeedback({ kind: 'ok', text: res.message });
+      const okMsg = res.message || 'Conexão testada com sucesso.';
+      setFeedback({ kind: 'ok', text: okMsg });
+      setRemoteActionFeedback({ kind: 'ok', text: okMsg, at: nowTimeLabel() });
     } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Falha no teste de conexão remota.',
-      });
+      const errMsg = err instanceof Error ? err.message : 'Falha no teste de conexão remota.';
+      setFeedback({ kind: 'err', text: errMsg });
+      setRemoteActionFeedback({ kind: 'err', text: errMsg, at: nowTimeLabel() });
     } finally {
       setRemoteTesting(false);
     }
@@ -705,6 +736,11 @@ export function BackupRestoreView() {
     if (!token) return;
     setFeedback(null);
     setRemotePushing(true);
+    setRemoteActionFeedback({
+      kind: 'info',
+      text: 'Gerando e enviando backup para o destino remoto...',
+      at: nowTimeLabel(),
+    });
     try {
       const res = await apiRequest<{
         ok: boolean;
@@ -717,16 +753,15 @@ export function BackupRestoreView() {
         token,
         body: { useDefaultPassword: true },
       });
-      setFeedback({
-        kind: 'ok',
-        text: `Backup "${res.filename}" (${formatBytes(res.sizeBytes)}) enviado para ${res.destination}.${res.prunedCount > 0 ? ` ${res.prunedCount} cópia(s) antiga(s) removida(s).` : ''}`,
-      });
+      const okMsg = `Backup "${res.filename}" (${formatBytes(res.sizeBytes)}) enviado para ${res.destination}.${res.prunedCount > 0 ? ` ${res.prunedCount} cópia(s) antiga(s) removida(s).` : ''}`;
+      setFeedback({ kind: 'ok', text: okMsg });
+      setRemoteActionFeedback({ kind: 'ok', text: okMsg, at: nowTimeLabel() });
       await loadOverview();
     } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Erro ao enviar backup para o destino remoto.',
-      });
+      const errMsg =
+        err instanceof Error ? err.message : 'Erro ao enviar backup para o destino remoto.';
+      setFeedback({ kind: 'err', text: errMsg });
+      setRemoteActionFeedback({ kind: 'err', text: errMsg, at: nowTimeLabel() });
     } finally {
       setRemotePushing(false);
     }
@@ -1085,6 +1120,7 @@ export function BackupRestoreView() {
               onClick={() => {
                 setActiveTab(tab.id);
                 setFeedback(null);
+                setRemoteActionFeedback(null);
               }}
               className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
                 active
@@ -1535,7 +1571,10 @@ export function BackupRestoreView() {
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setRemoteType(opt.id)}
+                      onClick={() => {
+                        setRemoteType(opt.id);
+                        setRemoteActionFeedback(null);
+                      }}
                       className={`text-left rounded-xl border p-3.5 transition-colors ${
                         selected
                           ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
@@ -1604,7 +1643,10 @@ export function BackupRestoreView() {
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setRemoteType(opt.id)}
+                      onClick={() => {
+                        setRemoteType(opt.id);
+                        setRemoteActionFeedback(null);
+                      }}
                       className={`text-left rounded-xl border p-3.5 transition-colors ${
                         selected
                           ? 'border-sky-600 bg-sky-50/70 dark:bg-sky-950/40'
@@ -2392,29 +2434,66 @@ export function BackupRestoreView() {
             </div>
           )}
 
+          {/* Inline Action Feedback (always visible directly above the buttons) */}
+          {remoteActionFeedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+                remoteActionFeedback.kind === 'ok'
+                  ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                  : remoteActionFeedback.kind === 'err'
+                    ? 'border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                    : 'border-sky-200 dark:border-sky-900/70 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {remoteActionFeedback.kind === 'ok' ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                ) : remoteActionFeedback.kind === 'err' ? (
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                ) : (
+                  <RefreshCw className="h-4 w-4 shrink-0 mt-0.5 animate-spin" />
+                )}
+                <span className="leading-relaxed font-medium">{remoteActionFeedback.text}</span>
+              </div>
+              <span className="shrink-0 text-[10px] opacity-75 tabular-nums pt-0.5">
+                {remoteActionFeedback.at}
+              </span>
+            </div>
+          )}
+
           {/* Action Buttons */}
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
               {remoteType !== 'none' && (
                 <button
                   type="button"
-                  disabled={remoteTesting}
+                  disabled={remoteTesting || remoteSaving || remotePushing}
                   onClick={() => void handleTestRemote()}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200"
                 >
-                  <Play className="h-3.5 w-3.5" />
-                  {remoteTesting ? 'Testando...' : 'Testar conexão'}
+                  {remoteTesting ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  {remoteTesting ? 'Testando conexão...' : 'Testar conexão'}
                 </button>
               )}
 
               {overview?.remote.type !== 'none' && (
                 <button
                   type="button"
-                  disabled={remotePushing}
+                  disabled={remotePushing || remoteTesting || remoteSaving}
                   onClick={() => void handlePushRemoteNow()}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-2 text-xs font-medium text-white"
                 >
-                  <CloudUpload className="h-3.5 w-3.5" />
+                  {remotePushing ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="h-3.5 w-3.5" />
+                  )}
                   {remotePushing ? 'Enviando backup...' : 'Enviar backup agora'}
                 </button>
               )}
@@ -2422,10 +2501,14 @@ export function BackupRestoreView() {
 
             <button
               type="submit"
-              disabled={remoteSaving}
+              disabled={remoteSaving || remoteTesting || remotePushing}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-60 px-4 py-2 text-xs font-medium text-white"
             >
-              <Save className="h-3.5 w-3.5" />
+              {remoteSaving ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
               {remoteSaving ? 'Salvando...' : 'Salvar destino'}
             </button>
           </div>
