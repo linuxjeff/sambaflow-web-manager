@@ -444,7 +444,16 @@ export interface ConnectionGuideInfo {
   }>;
 }
 
-export type BackupRemoteType = 'none' | 's3' | 'webdav' | 'folder' | 'http';
+export type BackupRemoteType =
+  | 'none'
+  | 'gdrive'
+  | 'onedrive'
+  | 'dropbox'
+  | 'mega'
+  | 's3'
+  | 'webdav'
+  | 'folder'
+  | 'http';
 export type BackupScheduleFrequency = 'daily' | 'weekly' | 'interval';
 
 export interface BackupInventory {
@@ -465,6 +474,46 @@ export interface BackupInventory {
     tlsFiles: number;
   };
   lastBackupAt: string | null;
+}
+
+export interface BackupGDrivePublicConfig {
+  authMode: 'oauth' | 'service_account';
+  clientId: string;
+  hasClientSecret: boolean;
+  hasRefreshToken: boolean;
+  hasServiceAccountJson: boolean;
+  folderId: string;
+  sharedDriveId: string;
+}
+
+export interface BackupOneDrivePublicConfig {
+  tenantId: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  hasRefreshToken: boolean;
+  folderPath: string;
+  driveId: string;
+}
+
+export interface BackupDropboxPublicConfig {
+  appKey: string;
+  hasAppSecret: boolean;
+  hasRefreshToken: boolean;
+  hasAccessToken: boolean;
+  folderPath: string;
+}
+
+export interface BackupMegaPublicConfig {
+  mode: 's4' | 'webdav';
+  s4Region: string;
+  s4Endpoint: string;
+  s4Bucket: string;
+  s4Prefix: string;
+  s4AccessKeyId: string;
+  hasS4SecretAccessKey: boolean;
+  webdavUrl: string;
+  webdavUsername: string;
+  hasWebdavPassword: boolean;
 }
 
 export interface BackupS3PublicConfig {
@@ -497,6 +546,10 @@ export interface BackupRemoteConfigPublic {
   type: BackupRemoteType;
   retentionCount: number;
   includeShareFiles: boolean;
+  gdrive: BackupGDrivePublicConfig;
+  onedrive: BackupOneDrivePublicConfig;
+  dropbox: BackupDropboxPublicConfig;
+  mega: BackupMegaPublicConfig;
   s3: BackupS3PublicConfig;
   webdav: BackupWebDavPublicConfig;
   folder: BackupFolderPublicConfig;

@@ -16,6 +16,42 @@ export interface StoredRemoteConfig {
   type: BackupRemoteType;
   retentionCount: number;
   includeShareFiles: boolean;
+  gdrive: {
+    authMode: 'oauth' | 'service_account';
+    clientId: string;
+    clientSecretEnc: string;
+    refreshTokenEnc: string;
+    serviceAccountJsonEnc: string;
+    folderId: string;
+    sharedDriveId: string;
+  };
+  onedrive: {
+    tenantId: string;
+    clientId: string;
+    clientSecretEnc: string;
+    refreshTokenEnc: string;
+    folderPath: string;
+    driveId: string;
+  };
+  dropbox: {
+    appKey: string;
+    appSecretEnc: string;
+    refreshTokenEnc: string;
+    accessTokenEnc: string;
+    folderPath: string;
+  };
+  mega: {
+    mode: 's4' | 'webdav';
+    s4Region: string;
+    s4Endpoint: string;
+    s4Bucket: string;
+    s4Prefix: string;
+    s4AccessKeyId: string;
+    s4SecretAccessKeyEnc: string;
+    webdavUrl: string;
+    webdavUsername: string;
+    webdavPasswordEnc: string;
+  };
   s3: {
     endpoint: string;
     region: string;
@@ -71,6 +107,42 @@ function createDefaultBackupConfig(): StoredBackupConfig {
       type: 'none',
       retentionCount: 7,
       includeShareFiles: true,
+      gdrive: {
+        authMode: 'oauth',
+        clientId: '',
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+        serviceAccountJsonEnc: '',
+        folderId: '',
+        sharedDriveId: '',
+      },
+      onedrive: {
+        tenantId: 'common',
+        clientId: '',
+        clientSecretEnc: '',
+        refreshTokenEnc: '',
+        folderPath: '/SambaGuardBackups',
+        driveId: '',
+      },
+      dropbox: {
+        appKey: '',
+        appSecretEnc: '',
+        refreshTokenEnc: '',
+        accessTokenEnc: '',
+        folderPath: '/SambaGuardBackups',
+      },
+      mega: {
+        mode: 's4',
+        s4Region: 'eu-central-1',
+        s4Endpoint: '',
+        s4Bucket: '',
+        s4Prefix: 'sambaguard-backups/',
+        s4AccessKeyId: '',
+        s4SecretAccessKeyEnc: '',
+        webdavUrl: '',
+        webdavUsername: '',
+        webdavPasswordEnc: '',
+      },
       s3: {
         endpoint: '',
         region: 'us-east-1',
@@ -140,6 +212,10 @@ export function loadBackupConfig(): StoredBackupConfig {
       remote: {
         ...defaults.remote,
         ...(parsed.remote ?? {}),
+        gdrive: { ...defaults.remote.gdrive, ...(parsed.remote?.gdrive ?? {}) },
+        onedrive: { ...defaults.remote.onedrive, ...(parsed.remote?.onedrive ?? {}) },
+        dropbox: { ...defaults.remote.dropbox, ...(parsed.remote?.dropbox ?? {}) },
+        mega: { ...defaults.remote.mega, ...(parsed.remote?.mega ?? {}) },
         s3: { ...defaults.remote.s3, ...(parsed.remote?.s3 ?? {}) },
         webdav: { ...defaults.remote.webdav, ...(parsed.remote?.webdav ?? {}) },
         folder: { ...defaults.remote.folder, ...(parsed.remote?.folder ?? {}) },
@@ -234,6 +310,42 @@ export function toPublicRemoteConfig(remote: StoredRemoteConfig): BackupRemoteCo
     type: remote.type,
     retentionCount: remote.retentionCount,
     includeShareFiles: remote.includeShareFiles,
+    gdrive: {
+      authMode: remote.gdrive.authMode === 'service_account' ? 'service_account' : 'oauth',
+      clientId: remote.gdrive.clientId,
+      hasClientSecret: Boolean(remote.gdrive.clientSecretEnc),
+      hasRefreshToken: Boolean(remote.gdrive.refreshTokenEnc),
+      hasServiceAccountJson: Boolean(remote.gdrive.serviceAccountJsonEnc),
+      folderId: remote.gdrive.folderId,
+      sharedDriveId: remote.gdrive.sharedDriveId,
+    },
+    onedrive: {
+      tenantId: remote.onedrive.tenantId || 'common',
+      clientId: remote.onedrive.clientId,
+      hasClientSecret: Boolean(remote.onedrive.clientSecretEnc),
+      hasRefreshToken: Boolean(remote.onedrive.refreshTokenEnc),
+      folderPath: remote.onedrive.folderPath || '/SambaGuardBackups',
+      driveId: remote.onedrive.driveId,
+    },
+    dropbox: {
+      appKey: remote.dropbox.appKey,
+      hasAppSecret: Boolean(remote.dropbox.appSecretEnc),
+      hasRefreshToken: Boolean(remote.dropbox.refreshTokenEnc),
+      hasAccessToken: Boolean(remote.dropbox.accessTokenEnc),
+      folderPath: remote.dropbox.folderPath || '/SambaGuardBackups',
+    },
+    mega: {
+      mode: remote.mega.mode === 'webdav' ? 'webdav' : 's4',
+      s4Region: remote.mega.s4Region || 'eu-central-1',
+      s4Endpoint: remote.mega.s4Endpoint,
+      s4Bucket: remote.mega.s4Bucket,
+      s4Prefix: remote.mega.s4Prefix,
+      s4AccessKeyId: remote.mega.s4AccessKeyId,
+      hasS4SecretAccessKey: Boolean(remote.mega.s4SecretAccessKeyEnc),
+      webdavUrl: remote.mega.webdavUrl,
+      webdavUsername: remote.mega.webdavUsername,
+      hasWebdavPassword: Boolean(remote.mega.webdavPasswordEnc),
+    },
     s3: {
       endpoint: remote.s3.endpoint,
       region: remote.s3.region,

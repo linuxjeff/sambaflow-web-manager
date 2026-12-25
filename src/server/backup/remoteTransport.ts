@@ -840,19 +840,930 @@ async function uploadHttpFile(
   return { destination: targetUrl.toString() };
 }
 
+// --- Shared Streaming Helpers for Cloud APIs ---
+
+const BACKUP_NAME_RE = /^sambaguard-backup-[a-zA-Z0-9._-]+\.(zip|zip\.enc)$/;
+const GDRIVE_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB required by Google Drive)
+const ONEDRIVE_CHUNK_SIZE = 320 * 1024 * 32; // 10 MiB (exact multiple of 320 KiB required by Microsoft Graph)
+const DROPBOX_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB (multiple of 4 MiB recommended by Dropbox)
+
+function encodeBase64Url(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+async function readExactFileSlice(
+  fh: fs.promises.FileHandle,
+  offset: number,
+  length: number
+): Promise<Buffer> {
+  const buf = Buffer.allocUnsafe(length);
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await fh.read(buf, filled, length - filled, offset + filled);
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return filled === length ? buf : buf.subarray(0, filled);
+}
+
+function normalizeCloudFolderPath(raw: string, fallback = '/SambaGuardBackups'): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/\/+$/g, '');
+  if (!cleaned || cleaned === '/') return fallback;
+  const parts = cleaned.split('/').filter(Boolean);
+  for (const seg of parts) {
+    if (seg === '.' || seg === '..' || seg.includes('\0')) {
+      throw new Error('Caminho de pasta na nuvem inválido.');
+    }
+  }
+  return `/${parts.join('/')}`;
+}
+
+function parseJsonSafe<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+// --- 5. Google Drive Transport (OAuth Refresh Token & Service Account RS256 + Resumable Upload) ---
+
+interface GDriveSecrets {
+  clientSecret: string;
+  refreshToken: string;
+  serviceAccountJson: string;
+}
+
+async function getGDriveAccessToken(
+  gdrive: StoredRemoteConfig['gdrive'],
+  secrets: GDriveSecrets
+): Promise<string> {
+  const tokenUrl = new URL('https://oauth2.googleapis.com/token');
+
+  if (gdrive.authMode === 'service_account') {
+    if (!secrets.serviceAccountJson.trim()) {
+      throw new Error('Cole o conteúdo do JSON da Conta de Serviço do Google Cloud.');
+    }
+    const sa = parseJsonSafe<{ client_email?: string; private_key?: string }>(
+      secrets.serviceAccountJson
+    );
+    if (
+      !sa ||
+      typeof sa.client_email !== 'string' ||
+      !sa.client_email.includes('@') ||
+      typeof sa.private_key !== 'string' ||
+      !sa.private_key.includes('BEGIN')
+    ) {
+      throw new Error('JSON da Conta de Serviço inválido: campos client_email ou private_key ausentes.');
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = encodeBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claim = encodeBase64Url(
+      JSON.stringify({
+        iss: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    );
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${header}.${claim}`);
+    signer.end();
+    const signature = encodeBase64Url(signer.sign(sa.private_key));
+    const assertion = `${header}.${claim}.${signature}`;
+
+    const form = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }).toString();
+    const bodyBuf = Buffer.from(form, 'utf-8');
+    const res = await sendHttpRequest(tokenUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'content-length': String(bodyBuf.length),
+      },
+      body: bodyBuf,
+      timeoutMs: TEST_TIMEOUT_MS,
+    });
+    const parsed = parseJsonSafe<{ access_token?: string; error_description?: string; error?: string }>(
+      res.body
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300 || !parsed?.access_token) {
+      throw new Error(
+        `Falha ao autenticar Conta de Serviço no Google Drive: ${parsed?.error_description || parsed?.error || `HTTP ${res.statusCode}`}`
+      );
+    }
+    return parsed.access_token;
+  }
+
+  // OAuth 2.0 Refresh Token (personal @gmail.com or Google Workspace)
+  if (!gdrive.clientId.trim() || !secrets.clientSecret || !secrets.refreshToken) {
+    throw new Error(
+      'Preencha Client ID, Client Secret e Refresh Token para conectar ao Google Drive.'
+    );
+  }
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token',
+    client_id: gdrive.clientId.trim(),
+    client_secret: secrets.clientSecret,
+    refresh_token: secrets.refreshToken,
+  }).toString();
+  const bodyBuf = Buffer.from(form, 'utf-8');
+  const res = await sendHttpRequest(tokenUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'content-length': String(bodyBuf.length),
+    },
+    body: bodyBuf,
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  const parsed = parseJsonSafe<{ access_token?: string; error_description?: string; error?: string }>(
+    res.body
+  );
+  if (res.statusCode < 200 || res.statusCode >= 300 || !parsed?.access_token) {
+    throw new Error(
+      `Falha ao renovar token do Google Drive: ${parsed?.error_description || parsed?.error || `HTTP ${res.statusCode}`}`
+    );
+  }
+  return parsed.access_token;
+}
+
+function validateGDriveId(raw: string, label: string): string {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  if (!/^[a-zA-Z0-9_-]{3,128}$/.test(val)) {
+    throw new Error(`${label} do Google Drive inválido.`);
+  }
+  return val;
+}
+
+async function testGDriveConnection(
+  gdrive: StoredRemoteConfig['gdrive'],
+  secrets: GDriveSecrets
+): Promise<string> {
+  const accessToken = await getGDriveAccessToken(gdrive, secrets);
+  const folderId = validateGDriveId(gdrive.folderId, 'ID da pasta');
+
+  let folderLabel = 'raiz do Drive';
+  if (folderId) {
+    const folderUrl = new URL(
+      `https://www.googleapis.com/drive/v3/files/${folderId}?fields=id,name,mimeType&supportsAllDrives=true`
+    );
+    const fRes = await sendHttpRequest(folderUrl, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${accessToken}` },
+      timeoutMs: TEST_TIMEOUT_MS,
+    });
+    if (fRes.statusCode < 200 || fRes.statusCode >= 300) {
+      throw new Error(
+        `Pasta "${folderId}" não encontrada ou sem permissão no Google Drive (HTTP ${fRes.statusCode}).`
+      );
+    }
+    const fData = parseJsonSafe<{ name?: string; mimeType?: string }>(fRes.body);
+    if (fData?.mimeType && fData.mimeType !== 'application/vnd.google-apps.folder') {
+      throw new Error('O ID informado no Google Drive não corresponde a uma pasta.');
+    }
+    folderLabel = `pasta "${fData?.name || folderId}"`;
+  }
+
+  const aboutUrl = new URL(
+    'https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)'
+  );
+  const aRes = await sendHttpRequest(aboutUrl, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${accessToken}` },
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  const aData = parseJsonSafe<{ user?: { displayName?: string; emailAddress?: string } }>(aRes.body);
+  const account = aData?.user?.emailAddress || aData?.user?.displayName || 'conta autorizada';
+  return `Google Drive conectado com sucesso (${account} · ${folderLabel}).`;
+}
+
+async function uploadGDriveFile(
+  gdrive: StoredRemoteConfig['gdrive'],
+  secrets: GDriveSecrets,
+  localFilePath: string,
+  filename: string
+): Promise<{ destination: string }> {
+  const accessToken = await getGDriveAccessToken(gdrive, secrets);
+  const folderId = validateGDriveId(gdrive.folderId, 'ID da pasta');
+  const stat = await fs.promises.stat(localFilePath);
+
+  const metaObj: Record<string, unknown> = { name: filename };
+  if (folderId) metaObj.parents = [folderId];
+  const metaBuf = Buffer.from(JSON.stringify(metaObj), 'utf-8');
+
+  const initUrl = new URL(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true'
+  );
+  const initRes = await sendHttpRequest(initUrl, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      'content-type': 'application/json; charset=UTF-8',
+      'content-length': String(metaBuf.length),
+      'x-upload-content-type': 'application/octet-stream',
+      'x-upload-content-length': String(stat.size),
+    },
+    body: metaBuf,
+  });
+  if (initRes.statusCode < 200 || initRes.statusCode >= 300) {
+    throw new Error(`Falha ao iniciar upload retomável no Google Drive (HTTP ${initRes.statusCode}).`);
+  }
+
+  const locationRaw = String(initRes.headers.location || '').trim();
+  if (!locationRaw) {
+    throw new Error('Google Drive não retornou a URL de sessão retomável (Location).');
+  }
+  const uploadUrl = await assertSafeExternalUrl(locationRaw);
+  if (uploadUrl.protocol !== 'https:' || !uploadUrl.hostname.endsWith('.googleapis.com')) {
+    throw new Error('URL de upload retornada pelo Google Drive fora do domínio esperado.');
+  }
+
+  const fh = await fs.promises.open(localFilePath, 'r');
+  try {
+    let offset = 0;
+    while (offset < stat.size) {
+      const len = Math.min(GDRIVE_CHUNK_SIZE, stat.size - offset);
+      const chunk = await readExactFileSlice(fh, offset, len);
+      const end = offset + chunk.length - 1;
+      const chunkRes = await sendHttpRequest(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(chunk.length),
+          'content-range': `bytes ${offset}-${end}/${stat.size}`,
+        },
+        body: chunk,
+      });
+
+      const isFinal = offset + chunk.length >= stat.size;
+      if (isFinal) {
+        if (chunkRes.statusCode < 200 || chunkRes.statusCode >= 300) {
+          throw new Error(`Falha ao finalizar upload no Google Drive (HTTP ${chunkRes.statusCode}).`);
+        }
+      } else if (chunkRes.statusCode !== 308 && (chunkRes.statusCode < 200 || chunkRes.statusCode >= 300)) {
+        throw new Error(`Falha durante envio em partes ao Google Drive (HTTP ${chunkRes.statusCode}).`);
+      }
+      offset += chunk.length;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  return { destination: `gdrive://${folderId || 'root'}/${filename}` };
+}
+
+async function pruneGDriveBackups(
+  gdrive: StoredRemoteConfig['gdrive'],
+  secrets: GDriveSecrets,
+  retentionCount: number
+): Promise<number> {
+  const keep = Math.max(1, Math.min(100, Math.floor(retentionCount || 7)));
+  const accessToken = await getGDriveAccessToken(gdrive, secrets);
+  const folderId = validateGDriveId(gdrive.folderId, 'ID da pasta');
+  const sharedDriveId = validateGDriveId(gdrive.sharedDriveId, 'ID do Drive Compartilhado');
+
+  const qParts = ["name contains 'sambaguard-backup-'", 'trashed = false'];
+  if (folderId) qParts.push(`'${folderId}' in parents`);
+
+  const listUrl = new URL('https://www.googleapis.com/drive/v3/files');
+  listUrl.searchParams.set('q', qParts.join(' and '));
+  listUrl.searchParams.set('orderBy', 'createdTime desc');
+  listUrl.searchParams.set('pageSize', '200');
+  listUrl.searchParams.set('fields', 'files(id,name,createdTime)');
+  listUrl.searchParams.set('supportsAllDrives', 'true');
+  listUrl.searchParams.set('includeItemsFromAllDrives', 'true');
+  if (sharedDriveId) {
+    listUrl.searchParams.set('corpora', 'drive');
+    listUrl.searchParams.set('driveId', sharedDriveId);
+  }
+
+  const listRes = await sendHttpRequest(listUrl, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${accessToken}` },
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  if (listRes.statusCode < 200 || listRes.statusCode >= 300) return 0;
+
+  const parsed = parseJsonSafe<{ files?: Array<{ id: string; name: string }> }>(listRes.body);
+  const validFiles = (parsed?.files ?? []).filter((f) => BACKUP_NAME_RE.test(f.name));
+  if (validFiles.length <= keep) return 0;
+
+  let removed = 0;
+  for (const old of validFiles.slice(keep)) {
+    try {
+      const delUrl = new URL(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(old.id)}?supportsAllDrives=true`
+      );
+      const delRes = await sendHttpRequest(delUrl, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${accessToken}` },
+        timeoutMs: TEST_TIMEOUT_MS,
+      });
+      if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+        removed += 1;
+      }
+    } catch {
+      // Ignore individual cleanup errors
+    }
+  }
+  return removed;
+}
+
+// --- 6. Microsoft OneDrive / SharePoint Transport (Microsoft Graph Upload Session) ---
+
+interface OneDriveSecrets {
+  clientSecret: string;
+  refreshToken: string;
+}
+
+function validateOneDriveTenant(raw: string): string {
+  const val = String(raw || 'common').trim() || 'common';
+  if (!/^[a-zA-Z0-9.-]{1,100}$/.test(val)) {
+    throw new Error('Tenant ID do Microsoft OneDrive / Entra ID inválido.');
+  }
+  return val;
+}
+
+function buildOneDrivePrefix(driveIdRaw: string): string {
+  const driveId = String(driveIdRaw || '').trim();
+  if (!driveId) return 'me/drive';
+  if (!/^[a-zA-Z0-9!._-]{2,128}$/.test(driveId)) {
+    throw new Error('Drive ID (SharePoint / OneDrive for Business) inválido.');
+  }
+  return `drives/${encodeURIComponent(driveId)}`;
+}
+
+async function getOneDriveAccessToken(
+  onedrive: StoredRemoteConfig['onedrive'],
+  secrets: OneDriveSecrets
+): Promise<string> {
+  const tenantId = validateOneDriveTenant(onedrive.tenantId);
+  if (!onedrive.clientId.trim() || !secrets.refreshToken) {
+    throw new Error('Preencha Client ID e Refresh Token para conectar ao Microsoft OneDrive.');
+  }
+  const params = new URLSearchParams({
+    grant_type: 'refresh_token',
+    client_id: onedrive.clientId.trim(),
+    refresh_token: secrets.refreshToken,
+    scope: 'Files.ReadWrite offline_access',
+  });
+  if (secrets.clientSecret) {
+    params.set('client_secret', secrets.clientSecret);
+  }
+
+  const tokenUrl = new URL(
+    `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`
+  );
+  const bodyBuf = Buffer.from(params.toString(), 'utf-8');
+  const res = await sendHttpRequest(tokenUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'content-length': String(bodyBuf.length),
+    },
+    body: bodyBuf,
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  const parsed = parseJsonSafe<{ access_token?: string; error_description?: string; error?: string }>(
+    res.body
+  );
+  if (res.statusCode < 200 || res.statusCode >= 300 || !parsed?.access_token) {
+    throw new Error(
+      `Falha ao renovar token do OneDrive: ${parsed?.error_description || parsed?.error || `HTTP ${res.statusCode}`}`
+    );
+  }
+  return parsed.access_token;
+}
+
+async function testOneDriveConnection(
+  onedrive: StoredRemoteConfig['onedrive'],
+  secrets: OneDriveSecrets
+): Promise<string> {
+  const accessToken = await getOneDriveAccessToken(onedrive, secrets);
+  const prefix = buildOneDrivePrefix(onedrive.driveId);
+  const driveUrl = new URL(`https://graph.microsoft.com/v1.0/${prefix}`);
+  const res = await sendHttpRequest(driveUrl, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${accessToken}` },
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Falha ao acessar OneDrive/SharePoint (HTTP ${res.statusCode}).`);
+  }
+  const data = parseJsonSafe<{
+    name?: string;
+    driveType?: string;
+    owner?: { user?: { displayName?: string } };
+  }>(res.body);
+  const label = data?.owner?.user?.displayName || data?.name || data?.driveType || 'OneDrive';
+  const folder = normalizeCloudFolderPath(onedrive.folderPath, '/SambaGuardBackups');
+  return `Microsoft OneDrive conectado com sucesso (${label} · pasta ${folder}).`;
+}
+
+async function uploadOneDriveFile(
+  onedrive: StoredRemoteConfig['onedrive'],
+  secrets: OneDriveSecrets,
+  localFilePath: string,
+  filename: string
+): Promise<{ destination: string }> {
+  const accessToken = await getOneDriveAccessToken(onedrive, secrets);
+  const prefix = buildOneDrivePrefix(onedrive.driveId);
+  const folder = normalizeCloudFolderPath(onedrive.folderPath, '/SambaGuardBackups');
+  const fullCloudPath = `${folder}/${filename}`;
+  const encodedPath = fullCloudPath
+    .replace(/^\/+/, '')
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+
+  const sessionUrl = new URL(
+    `https://graph.microsoft.com/v1.0/${prefix}/root:/${encodedPath}:/createUploadSession`
+  );
+  const sessionBody = Buffer.from(
+    JSON.stringify({
+      item: {
+        '@microsoft.graph.conflictBehavior': 'replace',
+        name: filename,
+      },
+    }),
+    'utf-8'
+  );
+  const sessionRes = await sendHttpRequest(sessionUrl, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      'content-type': 'application/json',
+      'content-length': String(sessionBody.length),
+    },
+    body: sessionBody,
+  });
+  if (sessionRes.statusCode < 200 || sessionRes.statusCode >= 300) {
+    throw new Error(
+      `Falha ao iniciar sessão de upload no OneDrive (HTTP ${sessionRes.statusCode}).`
+    );
+  }
+  const sessionData = parseJsonSafe<{ uploadUrl?: string }>(sessionRes.body);
+  if (!sessionData?.uploadUrl) {
+    throw new Error('Microsoft Graph não retornou uploadUrl para o envio.');
+  }
+
+  const uploadUrl = await assertSafeExternalUrl(sessionData.uploadUrl);
+  if (uploadUrl.protocol !== 'https:') {
+    throw new Error('URL de upload do OneDrive precisa utilizar HTTPS.');
+  }
+
+  const stat = await fs.promises.stat(localFilePath);
+  const fh = await fs.promises.open(localFilePath, 'r');
+  try {
+    let offset = 0;
+    while (offset < stat.size) {
+      const len = Math.min(ONEDRIVE_CHUNK_SIZE, stat.size - offset);
+      const chunk = await readExactFileSlice(fh, offset, len);
+      const end = offset + chunk.length - 1;
+      const chunkRes = await sendHttpRequest(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'content-length': String(chunk.length),
+          'content-range': `bytes ${offset}-${end}/${stat.size}`,
+        },
+        body: chunk,
+      });
+      if (chunkRes.statusCode < 200 || chunkRes.statusCode >= 300) {
+        throw new Error(`Falha ao enviar bloco para o OneDrive (HTTP ${chunkRes.statusCode}).`);
+      }
+      offset += chunk.length;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  return { destination: `onedrive://${fullCloudPath.replace(/^\/+/, '')}` };
+}
+
+async function pruneOneDriveBackups(
+  onedrive: StoredRemoteConfig['onedrive'],
+  secrets: OneDriveSecrets,
+  retentionCount: number
+): Promise<number> {
+  const keep = Math.max(1, Math.min(100, Math.floor(retentionCount || 7)));
+  const accessToken = await getOneDriveAccessToken(onedrive, secrets);
+  const prefix = buildOneDrivePrefix(onedrive.driveId);
+  const folder = normalizeCloudFolderPath(onedrive.folderPath, '/SambaGuardBackups');
+  const encodedFolder = folder
+    .replace(/^\/+/, '')
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+
+  const listUrl = new URL(
+    `https://graph.microsoft.com/v1.0/${prefix}/root:/${encodedFolder}:/children?$select=id,name,lastModifiedDateTime&$top=200`
+  );
+  const listRes = await sendHttpRequest(listUrl, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${accessToken}` },
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  if (listRes.statusCode < 200 || listRes.statusCode >= 300) return 0;
+
+  const parsed = parseJsonSafe<{
+    value?: Array<{ id: string; name: string; lastModifiedDateTime?: string }>;
+  }>(listRes.body);
+  const backups = (parsed?.value ?? [])
+    .filter((item) => BACKUP_NAME_RE.test(item.name))
+    .sort((a, b) => (b.name || '').localeCompare(a.name || ''));
+
+  if (backups.length <= keep) return 0;
+  let removed = 0;
+  for (const old of backups.slice(keep)) {
+    try {
+      const delUrl = new URL(
+        `https://graph.microsoft.com/v1.0/${prefix}/items/${encodeURIComponent(old.id)}`
+      );
+      const delRes = await sendHttpRequest(delUrl, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${accessToken}` },
+        timeoutMs: TEST_TIMEOUT_MS,
+      });
+      if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+        removed += 1;
+      }
+    } catch {
+      // Ignore single delete error
+    }
+  }
+  return removed;
+}
+
+// --- 7. Dropbox Transport (OAuth Refresh Token + Chunked Upload Session) ---
+
+interface DropboxSecrets {
+  appSecret: string;
+  refreshToken: string;
+  accessToken: string;
+}
+
+function encodeDropboxApiArg(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (ch) => {
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+  });
+}
+
+async function getDropboxAccessToken(
+  dropbox: StoredRemoteConfig['dropbox'],
+  secrets: DropboxSecrets
+): Promise<string> {
+  if (secrets.refreshToken) {
+    if (!dropbox.appKey.trim() || !secrets.appSecret) {
+      throw new Error('Informe App Key e App Secret junto com o Refresh Token do Dropbox.');
+    }
+    const tokenUrl = new URL('https://api.dropboxapi.com/oauth2/token');
+    const basic = Buffer.from(`${dropbox.appKey.trim()}:${secrets.appSecret}`, 'utf-8').toString(
+      'base64'
+    );
+    const bodyBuf = Buffer.from(
+      new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: secrets.refreshToken,
+      }).toString(),
+      'utf-8'
+    );
+    const res = await sendHttpRequest(tokenUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Basic ${basic}`,
+        'content-type': 'application/x-www-form-urlencoded',
+        'content-length': String(bodyBuf.length),
+      },
+      body: bodyBuf,
+      timeoutMs: TEST_TIMEOUT_MS,
+    });
+    const parsed = parseJsonSafe<{ access_token?: string; error_description?: string; error?: string }>(
+      res.body
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300 || !parsed?.access_token) {
+      throw new Error(
+        `Falha ao renovar token do Dropbox: ${parsed?.error_description || parsed?.error || `HTTP ${res.statusCode}`}`
+      );
+    }
+    return parsed.access_token;
+  }
+
+  if (secrets.accessToken) {
+    return secrets.accessToken;
+  }
+
+  throw new Error(
+    'Informe App Key, App Secret e Refresh Token (recomendado para 24/7) ou um Access Token do Dropbox.'
+  );
+}
+
+async function testDropboxConnection(
+  dropbox: StoredRemoteConfig['dropbox'],
+  secrets: DropboxSecrets
+): Promise<string> {
+  const accessToken = await getDropboxAccessToken(dropbox, secrets);
+  const url = new URL('https://api.dropboxapi.com/2/users/get_current_account');
+  const res = await sendHttpRequest(url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${accessToken}` },
+    timeoutMs: TEST_TIMEOUT_MS,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Falha ao validar conta Dropbox (HTTP ${res.statusCode}).`);
+  }
+  const data = parseJsonSafe<{ email?: string; name?: { display_name?: string } }>(res.body);
+  const label = data?.email || data?.name?.display_name || 'conta conectada';
+  const folder = normalizeCloudFolderPath(dropbox.folderPath, '/SambaGuardBackups');
+  return `Dropbox conectado com sucesso (${label} · pasta ${folder}).`;
+}
+
+async function uploadDropboxFile(
+  dropbox: StoredRemoteConfig['dropbox'],
+  secrets: DropboxSecrets,
+  localFilePath: string,
+  filename: string
+): Promise<{ destination: string }> {
+  const accessToken = await getDropboxAccessToken(dropbox, secrets);
+  const folder = normalizeCloudFolderPath(dropbox.folderPath, '/SambaGuardBackups');
+  const cloudPath = `${folder}/${filename}`;
+  const stat = await fs.promises.stat(localFilePath);
+
+  if (stat.size <= DROPBOX_CHUNK_SIZE) {
+    const uploadUrl = new URL('https://content.dropboxapi.com/2/files/upload');
+    const stream = fs.createReadStream(localFilePath, { highWaterMark: 64 * 1024 });
+    const res = await sendHttpRequest(uploadUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/octet-stream',
+        'content-length': String(stat.size),
+        'dropbox-api-arg': encodeDropboxApiArg({
+          path: cloudPath,
+          mode: 'overwrite',
+          autorename: false,
+          mute: true,
+        }),
+      },
+      body: stream,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new Error(`Falha ao enviar backup para o Dropbox (HTTP ${res.statusCode}).`);
+    }
+    return { destination: `dropbox://${cloudPath.replace(/^\/+/, '')}` };
+  }
+
+  // Chunked upload session for large backups (8 MiB sequential chunks)
+  const fh = await fs.promises.open(localFilePath, 'r');
+  try {
+    let offset = 0;
+    const firstChunk = await readExactFileSlice(fh, 0, Math.min(DROPBOX_CHUNK_SIZE, stat.size));
+    const startUrl = new URL('https://content.dropboxapi.com/2/files/upload_session/start');
+    const startRes = await sendHttpRequest(startUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/octet-stream',
+        'content-length': String(firstChunk.length),
+        'dropbox-api-arg': encodeDropboxApiArg({ close: false }),
+      },
+      body: firstChunk,
+    });
+    if (startRes.statusCode < 200 || startRes.statusCode >= 300) {
+      throw new Error(`Falha ao iniciar sessão de upload no Dropbox (HTTP ${startRes.statusCode}).`);
+    }
+    const startData = parseJsonSafe<{ session_id?: string }>(startRes.body);
+    if (!startData?.session_id) {
+      throw new Error('Dropbox não retornou session_id na sessão de upload.');
+    }
+    const sessionId = startData.session_id;
+    offset += firstChunk.length;
+
+    while (offset < stat.size) {
+      const remaining = stat.size - offset;
+      const len = Math.min(DROPBOX_CHUNK_SIZE, remaining);
+      const chunk = await readExactFileSlice(fh, offset, len);
+      const isFinal = offset + chunk.length >= stat.size;
+
+      if (!isFinal) {
+        const appendUrl = new URL('https://content.dropboxapi.com/2/files/upload_session/append_v2');
+        const appRes = await sendHttpRequest(appendUrl, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            'content-type': 'application/octet-stream',
+            'content-length': String(chunk.length),
+            'dropbox-api-arg': encodeDropboxApiArg({
+              cursor: { session_id: sessionId, offset },
+              close: false,
+            }),
+          },
+          body: chunk,
+        });
+        if (appRes.statusCode < 200 || appRes.statusCode >= 300) {
+          throw new Error(`Falha ao enviar parte do backup ao Dropbox (HTTP ${appRes.statusCode}).`);
+        }
+      } else {
+        const finishUrl = new URL('https://content.dropboxapi.com/2/files/upload_session/finish');
+        const finRes = await sendHttpRequest(finishUrl, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            'content-type': 'application/octet-stream',
+            'content-length': String(chunk.length),
+            'dropbox-api-arg': encodeDropboxApiArg({
+              cursor: { session_id: sessionId, offset },
+              commit: {
+                path: cloudPath,
+                mode: 'overwrite',
+                autorename: false,
+                mute: true,
+              },
+            }),
+          },
+          body: chunk,
+        });
+        if (finRes.statusCode < 200 || finRes.statusCode >= 300) {
+          throw new Error(`Falha ao concluir upload no Dropbox (HTTP ${finRes.statusCode}).`);
+        }
+      }
+      offset += chunk.length;
+    }
+  } finally {
+    await fh.close();
+  }
+
+  return { destination: `dropbox://${cloudPath.replace(/^\/+/, '')}` };
+}
+
+async function pruneDropboxBackups(
+  dropbox: StoredRemoteConfig['dropbox'],
+  secrets: DropboxSecrets,
+  retentionCount: number
+): Promise<number> {
+  const keep = Math.max(1, Math.min(100, Math.floor(retentionCount || 7)));
+  const accessToken = await getDropboxAccessToken(dropbox, secrets);
+  const folder = normalizeCloudFolderPath(dropbox.folderPath, '/SambaGuardBackups');
+
+  const listBody = Buffer.from(JSON.stringify({ path: folder, recursive: false }), 'utf-8');
+  const listRes = await sendHttpRequest(
+    new URL('https://api.dropboxapi.com/2/files/list_folder'),
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/json',
+        'content-length': String(listBody.length),
+      },
+      body: listBody,
+      timeoutMs: TEST_TIMEOUT_MS,
+    }
+  );
+  if (listRes.statusCode < 200 || listRes.statusCode >= 300) return 0;
+
+  const parsed = parseJsonSafe<{
+    entries?: Array<{ '.tag'?: string; name: string; path_lower?: string }>;
+  }>(listRes.body);
+  const backups = (parsed?.entries ?? [])
+    .filter((e) => e['.tag'] === 'file' && BACKUP_NAME_RE.test(e.name) && e.path_lower)
+    .sort((a, b) => b.name.localeCompare(a.name));
+
+  if (backups.length <= keep) return 0;
+  let removed = 0;
+  for (const old of backups.slice(keep)) {
+    try {
+      const delBody = Buffer.from(JSON.stringify({ path: old.path_lower }), 'utf-8');
+      const delRes = await sendHttpRequest(
+        new URL('https://api.dropboxapi.com/2/files/delete_v2'),
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            'content-type': 'application/json',
+            'content-length': String(delBody.length),
+          },
+          body: delBody,
+          timeoutMs: TEST_TIMEOUT_MS,
+        }
+      );
+      if (delRes.statusCode >= 200 && delRes.statusCode < 300) {
+        removed += 1;
+      }
+    } catch {
+      // Ignore individual cleanup errors
+    }
+  }
+  return removed;
+}
+
+// --- 8. MEGA Transport (MEGA S4 Native Object Storage & MEGA WebDAV / MEGAcmd) ---
+
+function buildMegaS4AsS3Config(mega: StoredRemoteConfig['mega']): StoredRemoteConfig['s3'] {
+  const region = (mega.s4Region || 'eu-central-1').trim();
+  if (!/^[a-z0-9-]{2,32}$/.test(region)) {
+    throw new Error('Região MEGA S4 inválida (ex.: eu-central-1, eu-west-2, ca-central-1).');
+  }
+  const endpoint = mega.s4Endpoint.trim() || `https://s3.${region}.s4.mega.io`;
+  return {
+    endpoint,
+    region,
+    bucket: mega.s4Bucket.trim(),
+    prefix: mega.s4Prefix.trim(),
+    accessKeyId: mega.s4AccessKeyId.trim(),
+    secretAccessKeyEnc: mega.s4SecretAccessKeyEnc,
+    forcePathStyle: true,
+  };
+}
+
 // --- Unified Remote Dispatchers ---
+
+export interface RemoteSecretOverrides {
+  gdriveClientSecret?: string;
+  gdriveRefreshToken?: string;
+  gdriveServiceAccountJson?: string;
+  onedriveClientSecret?: string;
+  onedriveRefreshToken?: string;
+  dropboxAppSecret?: string;
+  dropboxRefreshToken?: string;
+  dropboxAccessToken?: string;
+  megaS4SecretAccessKey?: string;
+  megaWebdavPassword?: string;
+  s3SecretAccessKey?: string;
+  webdavPassword?: string;
+  httpBearerToken?: string;
+}
 
 export async function testRemoteDestination(
   remote: StoredRemoteConfig,
-  overrideSecrets?: {
-    s3SecretAccessKey?: string;
-    webdavPassword?: string;
-    httpBearerToken?: string;
-  }
+  overrideSecrets?: RemoteSecretOverrides
 ): Promise<string> {
   switch (remote.type) {
+    case 'gdrive':
+      return testGDriveConnection(remote.gdrive, {
+        clientSecret:
+          overrideSecrets?.gdriveClientSecret ?? decryptStoredSecret(remote.gdrive.clientSecretEnc),
+        refreshToken:
+          overrideSecrets?.gdriveRefreshToken ?? decryptStoredSecret(remote.gdrive.refreshTokenEnc),
+        serviceAccountJson:
+          overrideSecrets?.gdriveServiceAccountJson ??
+          decryptStoredSecret(remote.gdrive.serviceAccountJsonEnc),
+      });
+    case 'onedrive':
+      return testOneDriveConnection(remote.onedrive, {
+        clientSecret:
+          overrideSecrets?.onedriveClientSecret ??
+          decryptStoredSecret(remote.onedrive.clientSecretEnc),
+        refreshToken:
+          overrideSecrets?.onedriveRefreshToken ??
+          decryptStoredSecret(remote.onedrive.refreshTokenEnc),
+      });
+    case 'dropbox':
+      return testDropboxConnection(remote.dropbox, {
+        appSecret:
+          overrideSecrets?.dropboxAppSecret ?? decryptStoredSecret(remote.dropbox.appSecretEnc),
+        refreshToken:
+          overrideSecrets?.dropboxRefreshToken ??
+          decryptStoredSecret(remote.dropbox.refreshTokenEnc),
+        accessToken:
+          overrideSecrets?.dropboxAccessToken ?? decryptStoredSecret(remote.dropbox.accessTokenEnc),
+      });
+    case 'mega': {
+      if (remote.mega.mode === 'webdav') {
+        const pass =
+          overrideSecrets?.megaWebdavPassword ?? decryptStoredSecret(remote.mega.webdavPasswordEnc);
+        const msg = await testWebDavConnection(
+          {
+            url: remote.mega.webdavUrl,
+            username: remote.mega.webdavUsername,
+            passwordEnc: remote.mega.webdavPasswordEnc,
+          },
+          pass
+        );
+        return `MEGA (WebDAV): ${msg}`;
+      }
+      const s4AsS3 = buildMegaS4AsS3Config(remote.mega);
+      const secret =
+        overrideSecrets?.megaS4SecretAccessKey ??
+        decryptStoredSecret(remote.mega.s4SecretAccessKeyEnc);
+      const msg = await testS3Connection(s4AsS3, secret);
+      return msg.replace('S3', 'MEGA S4');
+    }
     case 's3': {
-      const secret = overrideSecrets?.s3SecretAccessKey ?? decryptStoredSecret(remote.s3.secretAccessKeyEnc);
+      const secret =
+        overrideSecrets?.s3SecretAccessKey ?? decryptStoredSecret(remote.s3.secretAccessKeyEnc);
       return testS3Connection(remote.s3, secret);
     }
     case 'webdav': {
@@ -862,7 +1773,8 @@ export async function testRemoteDestination(
     case 'folder':
       return testFolderConnection(remote.folder.path);
     case 'http': {
-      const token = overrideSecrets?.httpBearerToken ?? decryptStoredSecret(remote.http.bearerTokenEnc);
+      const token =
+        overrideSecrets?.httpBearerToken ?? decryptStoredSecret(remote.http.bearerTokenEnc);
       return testHttpConnection(remote.http, token);
     }
     default:
@@ -876,6 +1788,67 @@ export async function pushFileToRemoteDestination(
   filename: string
 ): Promise<{ destination: string; prunedCount: number }> {
   switch (remote.type) {
+    case 'gdrive': {
+      const secrets: GDriveSecrets = {
+        clientSecret: decryptStoredSecret(remote.gdrive.clientSecretEnc),
+        refreshToken: decryptStoredSecret(remote.gdrive.refreshTokenEnc),
+        serviceAccountJson: decryptStoredSecret(remote.gdrive.serviceAccountJsonEnc),
+      };
+      const { destination } = await uploadGDriveFile(remote.gdrive, secrets, localFilePath, filename);
+      const prunedCount = await pruneGDriveBackups(remote.gdrive, secrets, remote.retentionCount);
+      return { destination, prunedCount };
+    }
+    case 'onedrive': {
+      const secrets: OneDriveSecrets = {
+        clientSecret: decryptStoredSecret(remote.onedrive.clientSecretEnc),
+        refreshToken: decryptStoredSecret(remote.onedrive.refreshTokenEnc),
+      };
+      const { destination } = await uploadOneDriveFile(
+        remote.onedrive,
+        secrets,
+        localFilePath,
+        filename
+      );
+      const prunedCount = await pruneOneDriveBackups(
+        remote.onedrive,
+        secrets,
+        remote.retentionCount
+      );
+      return { destination, prunedCount };
+    }
+    case 'dropbox': {
+      const secrets: DropboxSecrets = {
+        appSecret: decryptStoredSecret(remote.dropbox.appSecretEnc),
+        refreshToken: decryptStoredSecret(remote.dropbox.refreshTokenEnc),
+        accessToken: decryptStoredSecret(remote.dropbox.accessTokenEnc),
+      };
+      const { destination } = await uploadDropboxFile(
+        remote.dropbox,
+        secrets,
+        localFilePath,
+        filename
+      );
+      const prunedCount = await pruneDropboxBackups(remote.dropbox, secrets, remote.retentionCount);
+      return { destination, prunedCount };
+    }
+    case 'mega': {
+      if (remote.mega.mode === 'webdav') {
+        const pass = decryptStoredSecret(remote.mega.webdavPasswordEnc);
+        const wdCfg: StoredRemoteConfig['webdav'] = {
+          url: remote.mega.webdavUrl,
+          username: remote.mega.webdavUsername,
+          passwordEnc: remote.mega.webdavPasswordEnc,
+        };
+        const { destination } = await uploadWebDavFile(wdCfg, pass, localFilePath, filename);
+        const prunedCount = await pruneWebDavBackups(wdCfg, pass, remote.retentionCount);
+        return { destination: `mega-webdav://${destination.replace(/^https?:\/\//i, '')}`, prunedCount };
+      }
+      const s4AsS3 = buildMegaS4AsS3Config(remote.mega);
+      const secret = decryptStoredSecret(remote.mega.s4SecretAccessKeyEnc);
+      const { destination, key } = await uploadS3File(s4AsS3, secret, localFilePath, filename);
+      const prunedCount = await pruneS3Backups(s4AsS3, secret, remote.retentionCount);
+      return { destination: `mega-s4://${s4AsS3.bucket}/${key}` || destination, prunedCount };
+    }
     case 's3': {
       const secret = decryptStoredSecret(remote.s3.secretAccessKeyEnc);
       const { destination } = await uploadS3File(remote.s3, secret, localFilePath, filename);

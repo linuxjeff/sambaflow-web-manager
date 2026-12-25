@@ -35,6 +35,7 @@ import {
 } from '../backup/backupStorage.ts';
 import {
   assertSafeExternalUrl,
+  type RemoteSecretOverrides,
   testRemoteDestination,
   validateFolderDestinationPath,
 } from '../backup/remoteTransport.ts';
@@ -44,9 +45,23 @@ import { logEngine } from '../samba/logWatcher.ts';
 
 export const backupRouter = Router();
 
-const ALLOWED_REMOTE_TYPES = new Set<BackupRemoteType>(['none', 's3', 'webdav', 'folder', 'http']);
+const ALLOWED_REMOTE_TYPES = new Set<BackupRemoteType>([
+  'none',
+  'gdrive',
+  'onedrive',
+  'dropbox',
+  'mega',
+  's3',
+  'webdav',
+  'folder',
+  'http',
+]);
 const ALLOWED_FREQUENCIES = new Set<BackupScheduleFrequency>(['daily', 'weekly', 'interval']);
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const GDRIVE_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/;
+const ONEDRIVE_TENANT_RE = /^[a-zA-Z0-9.-]{1,100}$/;
+const ONEDRIVE_DRIVE_ID_RE = /^[a-zA-Z0-9!._-]{2,128}$/;
+const MEGA_REGION_RE = /^[a-z0-9-]{2,40}$/;
 
 // --- 1. Native Streaming Download via Short-Lived Single-Use Ticket (no session token in URL) ---
 
@@ -294,18 +309,14 @@ backupRouter.delete('/restore/:uploadId', async (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
-// --- 3. Remote Destinations (S3, WebDAV, Folder, HTTP) ---
+// --- 3. Remote Destinations (Google Drive, OneDrive, Dropbox, MEGA, S3, WebDAV, Folder, HTTP) ---
 
 async function buildMergedRemoteConfig(
   current: StoredRemoteConfig,
   body: Record<string, unknown>
 ): Promise<{
   next: StoredRemoteConfig;
-  rawOverrides: {
-    s3SecretAccessKey?: string;
-    webdavPassword?: string;
-    httpBearerToken?: string;
-  };
+  rawOverrides: RemoteSecretOverrides;
 }> {
   const type = String(body?.type ?? current.type) as BackupRemoteType;
   if (!ALLOWED_REMOTE_TYPES.has(type)) {
@@ -322,6 +333,18 @@ async function buildMergedRemoteConfig(
       ? Boolean(body.includeShareFiles)
       : current.includeShareFiles;
 
+  const gdriveIn = (
+    body?.gdrive && typeof body.gdrive === 'object' ? body.gdrive : {}
+  ) as Record<string, unknown>;
+  const onedriveIn = (
+    body?.onedrive && typeof body.onedrive === 'object' ? body.onedrive : {}
+  ) as Record<string, unknown>;
+  const dropboxIn = (
+    body?.dropbox && typeof body.dropbox === 'object' ? body.dropbox : {}
+  ) as Record<string, unknown>;
+  const megaIn = (
+    body?.mega && typeof body.mega === 'object' ? body.mega : {}
+  ) as Record<string, unknown>;
   const s3In = (body?.s3 && typeof body.s3 === 'object' ? body.s3 : {}) as Record<string, unknown>;
   const webdavIn = (
     body?.webdav && typeof body.webdav === 'object' ? body.webdav : {}
@@ -337,6 +360,55 @@ async function buildMergedRemoteConfig(
     type,
     retentionCount,
     includeShareFiles,
+    gdrive: {
+      authMode:
+        gdriveIn.authMode === 'service_account'
+          ? 'service_account'
+          : gdriveIn.authMode === 'oauth'
+            ? 'oauth'
+            : current.gdrive.authMode,
+      clientId: String(gdriveIn.clientId ?? current.gdrive.clientId ?? '').trim(),
+      clientSecretEnc: current.gdrive.clientSecretEnc,
+      refreshTokenEnc: current.gdrive.refreshTokenEnc,
+      serviceAccountJsonEnc: current.gdrive.serviceAccountJsonEnc,
+      folderId: String(gdriveIn.folderId ?? current.gdrive.folderId ?? '').trim(),
+      sharedDriveId: String(gdriveIn.sharedDriveId ?? current.gdrive.sharedDriveId ?? '').trim(),
+    },
+    onedrive: {
+      tenantId:
+        String(onedriveIn.tenantId ?? current.onedrive.tenantId ?? 'common').trim() || 'common',
+      clientId: String(onedriveIn.clientId ?? current.onedrive.clientId ?? '').trim(),
+      clientSecretEnc: current.onedrive.clientSecretEnc,
+      refreshTokenEnc: current.onedrive.refreshTokenEnc,
+      folderPath:
+        String(onedriveIn.folderPath ?? current.onedrive.folderPath ?? '/SambaGuardBackups').trim() ||
+        '/SambaGuardBackups',
+      driveId: String(onedriveIn.driveId ?? current.onedrive.driveId ?? '').trim(),
+    },
+    dropbox: {
+      appKey: String(dropboxIn.appKey ?? current.dropbox.appKey ?? '').trim(),
+      appSecretEnc: current.dropbox.appSecretEnc,
+      refreshTokenEnc: current.dropbox.refreshTokenEnc,
+      accessTokenEnc: current.dropbox.accessTokenEnc,
+      folderPath:
+        String(dropboxIn.folderPath ?? current.dropbox.folderPath ?? '/SambaGuardBackups').trim() ||
+        '/SambaGuardBackups',
+    },
+    mega: {
+      mode:
+        megaIn.mode === 'webdav' ? 'webdav' : megaIn.mode === 's4' ? 's4' : current.mega.mode,
+      s4Region:
+        String(megaIn.s4Region ?? current.mega.s4Region ?? 'eu-central-1').trim().toLowerCase() ||
+        'eu-central-1',
+      s4Endpoint: String(megaIn.s4Endpoint ?? current.mega.s4Endpoint ?? '').trim(),
+      s4Bucket: String(megaIn.s4Bucket ?? current.mega.s4Bucket ?? '').trim(),
+      s4Prefix: String(megaIn.s4Prefix ?? current.mega.s4Prefix ?? 'sambaguard-backups/').trim(),
+      s4AccessKeyId: String(megaIn.s4AccessKeyId ?? current.mega.s4AccessKeyId ?? '').trim(),
+      s4SecretAccessKeyEnc: current.mega.s4SecretAccessKeyEnc,
+      webdavUrl: String(megaIn.webdavUrl ?? current.mega.webdavUrl ?? '').trim(),
+      webdavUsername: String(megaIn.webdavUsername ?? current.mega.webdavUsername ?? '').trim(),
+      webdavPasswordEnc: current.mega.webdavPasswordEnc,
+    },
     s3: {
       endpoint: String(s3In.endpoint ?? current.s3.endpoint ?? '').trim(),
       region: String(s3In.region ?? current.s3.region ?? 'us-east-1').trim() || 'us-east-1',
@@ -365,12 +437,110 @@ async function buildMergedRemoteConfig(
     updatedAt: new Date().toISOString(),
   };
 
-  const rawOverrides: {
-    s3SecretAccessKey?: string;
-    webdavPassword?: string;
-    httpBearerToken?: string;
-  } = {};
+  const rawOverrides: RemoteSecretOverrides = {};
 
+  // Google Drive secrets
+  if (typeof gdriveIn.clientSecret === 'string' && gdriveIn.clientSecret.trim().length > 0) {
+    const val = gdriveIn.clientSecret.trim();
+    next.gdrive.clientSecretEnc = encryptStoredSecret(val);
+    rawOverrides.gdriveClientSecret = val;
+  } else if (gdriveIn.clearClientSecret === true) {
+    next.gdrive.clientSecretEnc = '';
+  }
+
+  if (typeof gdriveIn.refreshToken === 'string' && gdriveIn.refreshToken.trim().length > 0) {
+    const val = gdriveIn.refreshToken.trim();
+    next.gdrive.refreshTokenEnc = encryptStoredSecret(val);
+    rawOverrides.gdriveRefreshToken = val;
+  } else if (gdriveIn.clearRefreshToken === true) {
+    next.gdrive.refreshTokenEnc = '';
+  }
+
+  if (
+    typeof gdriveIn.serviceAccountJson === 'string' &&
+    gdriveIn.serviceAccountJson.trim().length > 0
+  ) {
+    const rawJson = gdriveIn.serviceAccountJson.trim();
+    let parsedSa: { client_email?: unknown; private_key?: unknown };
+    try {
+      parsedSa = JSON.parse(rawJson) as { client_email?: unknown; private_key?: unknown };
+    } catch {
+      throw new Error('JSON da Service Account do Google Drive está malformado.');
+    }
+    if (
+      typeof parsedSa.client_email !== 'string' ||
+      !parsedSa.client_email.includes('@') ||
+      typeof parsedSa.private_key !== 'string' ||
+      !parsedSa.private_key.includes('PRIVATE KEY')
+    ) {
+      throw new Error(
+        'JSON da Service Account inválido: deve conter client_email e private_key válidos.'
+      );
+    }
+    next.gdrive.serviceAccountJsonEnc = encryptStoredSecret(rawJson);
+    rawOverrides.gdriveServiceAccountJson = rawJson;
+  } else if (gdriveIn.clearServiceAccountJson === true) {
+    next.gdrive.serviceAccountJsonEnc = '';
+  }
+
+  // OneDrive secrets
+  if (typeof onedriveIn.clientSecret === 'string' && onedriveIn.clientSecret.trim().length > 0) {
+    const val = onedriveIn.clientSecret.trim();
+    next.onedrive.clientSecretEnc = encryptStoredSecret(val);
+    rawOverrides.onedriveClientSecret = val;
+  } else if (onedriveIn.clearClientSecret === true) {
+    next.onedrive.clientSecretEnc = '';
+  }
+
+  if (typeof onedriveIn.refreshToken === 'string' && onedriveIn.refreshToken.trim().length > 0) {
+    const val = onedriveIn.refreshToken.trim();
+    next.onedrive.refreshTokenEnc = encryptStoredSecret(val);
+    rawOverrides.onedriveRefreshToken = val;
+  } else if (onedriveIn.clearRefreshToken === true) {
+    next.onedrive.refreshTokenEnc = '';
+  }
+
+  // Dropbox secrets
+  if (typeof dropboxIn.appSecret === 'string' && dropboxIn.appSecret.trim().length > 0) {
+    const val = dropboxIn.appSecret.trim();
+    next.dropbox.appSecretEnc = encryptStoredSecret(val);
+    rawOverrides.dropboxAppSecret = val;
+  } else if (dropboxIn.clearAppSecret === true) {
+    next.dropbox.appSecretEnc = '';
+  }
+
+  if (typeof dropboxIn.refreshToken === 'string' && dropboxIn.refreshToken.trim().length > 0) {
+    const val = dropboxIn.refreshToken.trim();
+    next.dropbox.refreshTokenEnc = encryptStoredSecret(val);
+    rawOverrides.dropboxRefreshToken = val;
+  } else if (dropboxIn.clearRefreshToken === true) {
+    next.dropbox.refreshTokenEnc = '';
+  }
+
+  if (typeof dropboxIn.accessToken === 'string' && dropboxIn.accessToken.trim().length > 0) {
+    const val = dropboxIn.accessToken.trim();
+    next.dropbox.accessTokenEnc = encryptStoredSecret(val);
+    rawOverrides.dropboxAccessToken = val;
+  } else if (dropboxIn.clearAccessToken === true) {
+    next.dropbox.accessTokenEnc = '';
+  }
+
+  // MEGA secrets
+  if (typeof megaIn.s4SecretAccessKey === 'string' && megaIn.s4SecretAccessKey.length > 0) {
+    next.mega.s4SecretAccessKeyEnc = encryptStoredSecret(megaIn.s4SecretAccessKey);
+    rawOverrides.megaS4SecretAccessKey = megaIn.s4SecretAccessKey;
+  } else if (megaIn.clearS4SecretAccessKey === true) {
+    next.mega.s4SecretAccessKeyEnc = '';
+  }
+
+  if (typeof megaIn.webdavPassword === 'string' && megaIn.webdavPassword.length > 0) {
+    next.mega.webdavPasswordEnc = encryptStoredSecret(megaIn.webdavPassword);
+    rawOverrides.megaWebdavPassword = megaIn.webdavPassword;
+  } else if (megaIn.clearWebdavPassword === true) {
+    next.mega.webdavPasswordEnc = '';
+  }
+
+  // Enterprise secrets (S3, WebDAV, HTTP)
   if (typeof s3In.secretAccessKey === 'string' && s3In.secretAccessKey.length > 0) {
     next.s3.secretAccessKeyEnc = encryptStoredSecret(s3In.secretAccessKey);
     rawOverrides.s3SecretAccessKey = s3In.secretAccessKey;
@@ -393,7 +563,63 @@ async function buildMergedRemoteConfig(
   }
 
   // Validate active destination parameters strictly (including SSRF guard for external URLs)
-  if (type === 's3') {
+  if (type === 'gdrive') {
+    if (next.gdrive.folderId && !GDRIVE_ID_RE.test(next.gdrive.folderId)) {
+      throw new Error('ID da pasta do Google Drive inválido.');
+    }
+    if (next.gdrive.sharedDriveId && !GDRIVE_ID_RE.test(next.gdrive.sharedDriveId)) {
+      throw new Error('ID do Drive Compartilhado (Shared Drive) do Google Drive inválido.');
+    }
+    if (next.gdrive.authMode === 'service_account') {
+      if (!next.gdrive.serviceAccountJsonEnc) {
+        throw new Error('Cole o JSON da Service Account do Google Drive.');
+      }
+    } else {
+      if (!next.gdrive.clientId) throw new Error('Informe o Client ID do Google Drive.');
+      if (!next.gdrive.clientSecretEnc) throw new Error('Informe o Client Secret do Google Drive.');
+      if (!next.gdrive.refreshTokenEnc) throw new Error('Informe o Refresh Token do Google Drive.');
+    }
+  } else if (type === 'onedrive') {
+    if (!ONEDRIVE_TENANT_RE.test(next.onedrive.tenantId)) {
+      throw new Error('Tenant ID do Microsoft OneDrive / Entra ID inválido.');
+    }
+    if (!next.onedrive.clientId) {
+      throw new Error('Informe o Application (Client) ID do Microsoft OneDrive.');
+    }
+    if (!next.onedrive.refreshTokenEnc) {
+      throw new Error('Informe o Refresh Token do Microsoft OneDrive.');
+    }
+    if (next.onedrive.driveId && !ONEDRIVE_DRIVE_ID_RE.test(next.onedrive.driveId)) {
+      throw new Error('Drive ID (SharePoint / OneDrive for Business) inválido.');
+    }
+  } else if (type === 'dropbox') {
+    const hasRefreshFlow =
+      Boolean(next.dropbox.appKey) &&
+      Boolean(next.dropbox.appSecretEnc) &&
+      Boolean(next.dropbox.refreshTokenEnc);
+    const hasAccessToken = Boolean(next.dropbox.accessTokenEnc);
+    if (!hasRefreshFlow && !hasAccessToken) {
+      throw new Error(
+        'Informe App Key + App Secret + Refresh Token (recomendado 24/7) ou um Access Token do Dropbox.'
+      );
+    }
+  } else if (type === 'mega') {
+    if (next.mega.mode === 'webdav') {
+      await assertSafeExternalUrl(next.mega.webdavUrl);
+    } else {
+      if (!MEGA_REGION_RE.test(next.mega.s4Region)) {
+        throw new Error('Região do MEGA S4 inválida (ex.: eu-central-1, us-east-1).');
+      }
+      if (!next.mega.s4Bucket) throw new Error('Informe o nome do bucket no MEGA S4.');
+      if (!next.mega.s4AccessKeyId) throw new Error('Informe o Access Key ID do MEGA S4.');
+      if (!next.mega.s4SecretAccessKeyEnc) {
+        throw new Error('Informe a Secret Access Key do MEGA S4.');
+      }
+      if (next.mega.s4Endpoint) {
+        await assertSafeExternalUrl(next.mega.s4Endpoint);
+      }
+    }
+  } else if (type === 's3') {
     if (!next.s3.bucket) throw new Error('Informe o nome do bucket S3.');
     if (!next.s3.accessKeyId) throw new Error('Informe o Access Key ID S3.');
     if (next.s3.endpoint) {
@@ -440,11 +666,7 @@ backupRouter.post('/remote/test', async (req: AuthedRequest, res) => {
     const current = loadBackupConfig().remote;
     const hasDraft = req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0;
     let target = current;
-    let overrides: {
-      s3SecretAccessKey?: string;
-      webdavPassword?: string;
-      httpBearerToken?: string;
-    } = {};
+    let overrides: RemoteSecretOverrides = {};
 
     if (hasDraft) {
       const merged = await buildMergedRemoteConfig(current, req.body);

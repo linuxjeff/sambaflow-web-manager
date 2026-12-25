@@ -84,6 +84,16 @@ interface BackupManifest {
 }
 
 interface PortableBackupSecrets {
+  gdriveClientSecret?: string;
+  gdriveRefreshToken?: string;
+  gdriveServiceAccountJson?: string;
+  onedriveClientSecret?: string;
+  onedriveRefreshToken?: string;
+  dropboxAppSecret?: string;
+  dropboxRefreshToken?: string;
+  dropboxAccessToken?: string;
+  megaS4SecretAccessKey?: string;
+  megaWebdavPassword?: string;
   s3SecretAccessKey?: string;
   webdavPassword?: string;
   httpBearerToken?: string;
@@ -251,6 +261,16 @@ export function getBackupInventory(): BackupInventory {
 
 function stripSecretsFromBackupConfig(cfg: StoredBackupConfig): StoredBackupConfig {
   const sanitized = structuredClone(cfg);
+  sanitized.remote.gdrive.clientSecretEnc = '';
+  sanitized.remote.gdrive.refreshTokenEnc = '';
+  sanitized.remote.gdrive.serviceAccountJsonEnc = '';
+  sanitized.remote.onedrive.clientSecretEnc = '';
+  sanitized.remote.onedrive.refreshTokenEnc = '';
+  sanitized.remote.dropbox.appSecretEnc = '';
+  sanitized.remote.dropbox.refreshTokenEnc = '';
+  sanitized.remote.dropbox.accessTokenEnc = '';
+  sanitized.remote.mega.s4SecretAccessKeyEnc = '';
+  sanitized.remote.mega.webdavPasswordEnc = '';
   sanitized.remote.s3.secretAccessKeyEnc = '';
   sanitized.remote.webdav.passwordEnc = '';
   sanitized.remote.http.bearerTokenEnc = '';
@@ -268,6 +288,36 @@ function prepareBackupConfigForExport(
   }
   const exported: ExportedBackupConfig = structuredClone(cfg);
   const portableSecrets: PortableBackupSecrets = {};
+
+  const gdClientSecret = decryptStoredSecret(cfg.remote.gdrive.clientSecretEnc);
+  if (gdClientSecret) portableSecrets.gdriveClientSecret = gdClientSecret;
+
+  const gdRefreshToken = decryptStoredSecret(cfg.remote.gdrive.refreshTokenEnc);
+  if (gdRefreshToken) portableSecrets.gdriveRefreshToken = gdRefreshToken;
+
+  const gdSaJson = decryptStoredSecret(cfg.remote.gdrive.serviceAccountJsonEnc);
+  if (gdSaJson) portableSecrets.gdriveServiceAccountJson = gdSaJson;
+
+  const odClientSecret = decryptStoredSecret(cfg.remote.onedrive.clientSecretEnc);
+  if (odClientSecret) portableSecrets.onedriveClientSecret = odClientSecret;
+
+  const odRefreshToken = decryptStoredSecret(cfg.remote.onedrive.refreshTokenEnc);
+  if (odRefreshToken) portableSecrets.onedriveRefreshToken = odRefreshToken;
+
+  const dbxAppSecret = decryptStoredSecret(cfg.remote.dropbox.appSecretEnc);
+  if (dbxAppSecret) portableSecrets.dropboxAppSecret = dbxAppSecret;
+
+  const dbxRefreshToken = decryptStoredSecret(cfg.remote.dropbox.refreshTokenEnc);
+  if (dbxRefreshToken) portableSecrets.dropboxRefreshToken = dbxRefreshToken;
+
+  const dbxAccessToken = decryptStoredSecret(cfg.remote.dropbox.accessTokenEnc);
+  if (dbxAccessToken) portableSecrets.dropboxAccessToken = dbxAccessToken;
+
+  const megaS4Secret = decryptStoredSecret(cfg.remote.mega.s4SecretAccessKeyEnc);
+  if (megaS4Secret) portableSecrets.megaS4SecretAccessKey = megaS4Secret;
+
+  const megaWdPwd = decryptStoredSecret(cfg.remote.mega.webdavPasswordEnc);
+  if (megaWdPwd) portableSecrets.megaWebdavPassword = megaWdPwd;
 
   const s3Secret = decryptStoredSecret(cfg.remote.s3.secretAccessKeyEnc);
   if (s3Secret) portableSecrets.s3SecretAccessKey = s3Secret;
@@ -308,6 +358,10 @@ function migrateImportedBackupConfig(
     remote: {
       ...base.remote,
       ...parsed.remote,
+      gdrive: { ...base.remote.gdrive, ...(parsed.remote.gdrive ?? {}) },
+      onedrive: { ...base.remote.onedrive, ...(parsed.remote.onedrive ?? {}) },
+      dropbox: { ...base.remote.dropbox, ...(parsed.remote.dropbox ?? {}) },
+      mega: { ...base.remote.mega, ...(parsed.remote.mega ?? {}) },
       s3: { ...base.remote.s3, ...(parsed.remote.s3 ?? {}) },
       webdav: { ...base.remote.webdav, ...(parsed.remote.webdav ?? {}) },
       folder: { ...base.remote.folder, ...(parsed.remote.folder ?? {}) },
@@ -329,53 +383,66 @@ function migrateImportedBackupConfig(
   let portableSecretsMigrated = false;
   const portable = parsed.portableSecrets;
 
+  const reEncryptOrClear = (val: unknown): string => {
+    if (typeof val === 'string' && val.length > 0) {
+      portableSecretsMigrated = true;
+      return encryptStoredSecret(val);
+    }
+    return '';
+  };
+
   if (portable && typeof portable === 'object') {
-    if (typeof portable.s3SecretAccessKey === 'string' && portable.s3SecretAccessKey.length > 0) {
-      merged.remote.s3.secretAccessKeyEnc = encryptStoredSecret(portable.s3SecretAccessKey);
-      portableSecretsMigrated = true;
-    } else {
-      merged.remote.s3.secretAccessKeyEnc = '';
-    }
-
-    if (typeof portable.webdavPassword === 'string' && portable.webdavPassword.length > 0) {
-      merged.remote.webdav.passwordEnc = encryptStoredSecret(portable.webdavPassword);
-      portableSecretsMigrated = true;
-    } else {
-      merged.remote.webdav.passwordEnc = '';
-    }
-
-    if (typeof portable.httpBearerToken === 'string' && portable.httpBearerToken.length > 0) {
-      merged.remote.http.bearerTokenEnc = encryptStoredSecret(portable.httpBearerToken);
-      portableSecretsMigrated = true;
-    } else {
-      merged.remote.http.bearerTokenEnc = '';
-    }
-
-    if (typeof portable.defaultPassword === 'string' && portable.defaultPassword.length > 0) {
-      merged.schedule.defaultPasswordEnc = encryptStoredSecret(portable.defaultPassword);
-      portableSecretsMigrated = true;
-    } else {
-      merged.schedule.defaultPasswordEnc = '';
-    }
+    merged.remote.gdrive.clientSecretEnc = reEncryptOrClear(portable.gdriveClientSecret);
+    merged.remote.gdrive.refreshTokenEnc = reEncryptOrClear(portable.gdriveRefreshToken);
+    merged.remote.gdrive.serviceAccountJsonEnc = reEncryptOrClear(
+      portable.gdriveServiceAccountJson
+    );
+    merged.remote.onedrive.clientSecretEnc = reEncryptOrClear(portable.onedriveClientSecret);
+    merged.remote.onedrive.refreshTokenEnc = reEncryptOrClear(portable.onedriveRefreshToken);
+    merged.remote.dropbox.appSecretEnc = reEncryptOrClear(portable.dropboxAppSecret);
+    merged.remote.dropbox.refreshTokenEnc = reEncryptOrClear(portable.dropboxRefreshToken);
+    merged.remote.dropbox.accessTokenEnc = reEncryptOrClear(portable.dropboxAccessToken);
+    merged.remote.mega.s4SecretAccessKeyEnc = reEncryptOrClear(portable.megaS4SecretAccessKey);
+    merged.remote.mega.webdavPasswordEnc = reEncryptOrClear(portable.megaWebdavPassword);
+    merged.remote.s3.secretAccessKeyEnc = reEncryptOrClear(portable.s3SecretAccessKey);
+    merged.remote.webdav.passwordEnc = reEncryptOrClear(portable.webdavPassword);
+    merged.remote.http.bearerTokenEnc = reEncryptOrClear(portable.httpBearerToken);
+    merged.schedule.defaultPasswordEnc = reEncryptOrClear(portable.defaultPassword);
   } else {
     // Backward compatibility with earlier encrypted backups that lacked portableSecrets
     let unreadableFound = false;
-    if (merged.remote.s3.secretAccessKeyEnc && !decryptStoredSecret(merged.remote.s3.secretAccessKeyEnc)) {
-      merged.remote.s3.secretAccessKeyEnc = '';
-      unreadableFound = true;
-    }
-    if (merged.remote.webdav.passwordEnc && !decryptStoredSecret(merged.remote.webdav.passwordEnc)) {
-      merged.remote.webdav.passwordEnc = '';
-      unreadableFound = true;
-    }
-    if (merged.remote.http.bearerTokenEnc && !decryptStoredSecret(merged.remote.http.bearerTokenEnc)) {
-      merged.remote.http.bearerTokenEnc = '';
-      unreadableFound = true;
-    }
-    if (merged.schedule.defaultPasswordEnc && !decryptStoredSecret(merged.schedule.defaultPasswordEnc)) {
-      merged.schedule.defaultPasswordEnc = '';
-      unreadableFound = true;
-    }
+    const clearIfUnreadable = (enc: string): string => {
+      if (enc && !decryptStoredSecret(enc)) {
+        unreadableFound = true;
+        return '';
+      }
+      return enc;
+    };
+    merged.remote.gdrive.clientSecretEnc = clearIfUnreadable(merged.remote.gdrive.clientSecretEnc);
+    merged.remote.gdrive.refreshTokenEnc = clearIfUnreadable(merged.remote.gdrive.refreshTokenEnc);
+    merged.remote.gdrive.serviceAccountJsonEnc = clearIfUnreadable(
+      merged.remote.gdrive.serviceAccountJsonEnc
+    );
+    merged.remote.onedrive.clientSecretEnc = clearIfUnreadable(
+      merged.remote.onedrive.clientSecretEnc
+    );
+    merged.remote.onedrive.refreshTokenEnc = clearIfUnreadable(
+      merged.remote.onedrive.refreshTokenEnc
+    );
+    merged.remote.dropbox.appSecretEnc = clearIfUnreadable(merged.remote.dropbox.appSecretEnc);
+    merged.remote.dropbox.refreshTokenEnc = clearIfUnreadable(
+      merged.remote.dropbox.refreshTokenEnc
+    );
+    merged.remote.dropbox.accessTokenEnc = clearIfUnreadable(merged.remote.dropbox.accessTokenEnc);
+    merged.remote.mega.s4SecretAccessKeyEnc = clearIfUnreadable(
+      merged.remote.mega.s4SecretAccessKeyEnc
+    );
+    merged.remote.mega.webdavPasswordEnc = clearIfUnreadable(merged.remote.mega.webdavPasswordEnc);
+    merged.remote.s3.secretAccessKeyEnc = clearIfUnreadable(merged.remote.s3.secretAccessKeyEnc);
+    merged.remote.webdav.passwordEnc = clearIfUnreadable(merged.remote.webdav.passwordEnc);
+    merged.remote.http.bearerTokenEnc = clearIfUnreadable(merged.remote.http.bearerTokenEnc);
+    merged.schedule.defaultPasswordEnc = clearIfUnreadable(merged.schedule.defaultPasswordEnc);
+
     if (unreadableFound) {
       warnings.push(
         'Backup anterior de outro servidor sem segredos portáveis: informe novamente as senhas de nuvem/agendamento se necessário.'
