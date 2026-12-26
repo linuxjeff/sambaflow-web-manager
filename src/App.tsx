@@ -4,6 +4,7 @@ import { LoginView } from './client/components/auth/LoginView';
 import { ForcePasswordChangeView } from './client/components/auth/ForcePasswordChangeView';
 import { AppShell } from './client/components/layout/AppShell';
 import type { NavSection } from './client/components/dashboard/OverviewView';
+import type { SystemSettingsTab } from './client/components/settings/SystemSettingsHubView';
 
 const OverviewView = lazy(() =>
   import('./client/components/dashboard/OverviewView').then((m) => ({ default: m.OverviewView }))
@@ -25,24 +26,9 @@ const SambaUsersView = lazy(() =>
 const LogsView = lazy(() =>
   import('./client/components/logs/LogsView').then((m) => ({ default: m.LogsView }))
 );
-const AccessControlView = lazy(() =>
-  import('./client/components/rbac/AccessControlView').then((m) => ({
-    default: m.AccessControlView,
-  }))
-);
-const BackupRestoreView = lazy(() =>
-  import('./client/components/backup/BackupRestoreView').then((m) => ({
-    default: m.BackupRestoreView,
-  }))
-);
-const SystemSettingsView = lazy(() =>
-  import('./client/components/settings/SystemSettingsView').then((m) => ({
-    default: m.SystemSettingsView,
-  }))
-);
-const TlsCertificateView = lazy(() =>
-  import('./client/components/tls/TlsCertificateView').then((m) => ({
-    default: m.TlsCertificateView,
+const SystemSettingsHubView = lazy(() =>
+  import('./client/components/settings/SystemSettingsHubView').then((m) => ({
+    default: m.SystemSettingsHubView,
   }))
 );
 const ConnectionHelpView = lazy(() =>
@@ -64,6 +50,7 @@ function readInitialDarkMode(): boolean {
 function WorkspaceApp() {
   const { user, loading, hasPermission } = useAuth();
   const [section, setSection] = useState<NavSection>('overview');
+  const [settingsTab, setSettingsTab] = useState<SystemSettingsTab>('network');
   const [prefillSharePath, setPrefillSharePath] = useState<string | null>(null);
   const [openFileShareId, setOpenFileShareId] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(readInitialDarkMode);
@@ -89,12 +76,14 @@ function WorkspaceApp() {
   useEffect(() => {
     if (!user) {
       setSection('overview');
+      setSettingsTab('network');
       setPrefillSharePath(null);
       setOpenFileShareId(null);
       return;
     }
     setPrefillSharePath(null);
     setOpenFileShareId(null);
+    setSettingsTab('network');
     setSection(isOperatorOrAdmin ? 'overview' : hasPermission('files:access') ? 'files' : 'help');
   }, [user?.id, isOperatorOrAdmin]);
 
@@ -124,6 +113,15 @@ function WorkspaceApp() {
     setSection('files');
   };
 
+  const handleNavigate = (target: NavSection, tab?: SystemSettingsTab) => {
+    if (tab) {
+      setSettingsTab(tab);
+    }
+    setSection(target);
+  };
+
+  const canAccessSystemSettings = hasPermission('service:control') || hasPermission('rbac:manage');
+
   const canAccessSection = (target: NavSection): boolean => {
     switch (target) {
       case 'overview':
@@ -138,12 +136,8 @@ function WorkspaceApp() {
         return hasPermission('users:read');
       case 'logs':
         return hasPermission('logs:read');
-      case 'rbac':
-      case 'backup':
-        return hasPermission('rbac:manage');
-      case 'tls':
       case 'system-settings':
-        return hasPermission('service:control');
+        return canAccessSystemSettings;
       case 'help':
         return true;
       default:
@@ -174,7 +168,7 @@ function WorkspaceApp() {
         }
       >
         {effectiveSection === 'overview' && isOperatorOrAdmin && (
-          <OverviewView onNavigate={setSection} />
+          <OverviewView onNavigate={handleNavigate} />
         )}
         {effectiveSection === 'files' && hasPermission('files:access') && (
           <WebFilesView initialShareId={openFileShareId} />
@@ -191,15 +185,11 @@ function WorkspaceApp() {
         )}
         {effectiveSection === 'samba-users' && hasPermission('users:read') && <SambaUsersView />}
         {effectiveSection === 'logs' && hasPermission('logs:read') && <LogsView />}
-        {effectiveSection === 'rbac' && hasPermission('rbac:manage') && <AccessControlView />}
-        {effectiveSection === 'backup' && hasPermission('rbac:manage') && <BackupRestoreView />}
-        {effectiveSection === 'tls' && hasPermission('service:control') && (
-          <TlsCertificateView onOpenSettings={() => setSection('system-settings')} />
-        )}
-        {effectiveSection === 'system-settings' && hasPermission('service:control') && (
-          <SystemSettingsView
+        {effectiveSection === 'system-settings' && canAccessSystemSettings && (
+          <SystemSettingsHubView
+            activeTab={settingsTab}
+            onSelectTab={setSettingsTab}
             onOpenHelp={() => setSection('help')}
-            onOpenTls={() => setSection('tls')}
           />
         )}
         {effectiveSection === 'help' && (

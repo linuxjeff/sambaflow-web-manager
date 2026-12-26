@@ -16,6 +16,8 @@ import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 import { copyTextToClipboard } from '../../utils/clipboard';
 
+import type { SystemSettingsTab } from '../settings/SystemSettingsHubView';
+
 export type NavSection =
   | 'overview'
   | 'files'
@@ -23,9 +25,6 @@ export type NavSection =
   | 'directories'
   | 'samba-users'
   | 'logs'
-  | 'rbac'
-  | 'backup'
-  | 'tls'
   | 'system-settings'
   | 'help';
 
@@ -48,7 +47,11 @@ function formatMdnsModeLabel(mode: MdnsMode): string {
   return 'Standby';
 }
 
-export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection) => void }) {
+export function OverviewView({
+  onNavigate,
+}: {
+  onNavigate: (section: NavSection, settingsTab?: SystemSettingsTab) => void;
+}) {
   const { token, hasPermission } = useAuth();
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [recentLogs, setRecentLogs] = useState<LogEntry[]>([]);
@@ -207,7 +210,7 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
           <button
             type="button"
             disabled={!hasPermission('rbac:manage')}
-            onClick={() => hasPermission('rbac:manage') && onNavigate('rbac')}
+            onClick={() => hasPermission('rbac:manage') && onNavigate('system-settings', 'rbac')}
             className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -227,7 +230,7 @@ export function OverviewView({ onNavigate }: { onNavigate: (section: NavSection)
           <button
             type="button"
             disabled={!canControlService}
-            onClick={() => canControlService && onNavigate('system-settings')}
+            onClick={() => canControlService && onNavigate('system-settings', 'network')}
             className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 hover:border-sky-500/60 disabled:hover:border-slate-200 dark:disabled:hover:border-slate-800 disabled:cursor-default transition-colors"
           >
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">

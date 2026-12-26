@@ -2,7 +2,6 @@ import React, { Suspense, lazy, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Archive,
   CheckCircle2,
   FolderDown,
   FolderOpen,
@@ -15,7 +14,6 @@ import {
   Moon,
   Server,
   Settings,
-  Shield,
   ShieldCheck,
   Sun,
   Users,
@@ -38,6 +36,7 @@ interface NavItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   requiredPermission?: PermissionKey;
+  requiredAnyPermissions?: PermissionKey[];
   adminOnly?: boolean;
 }
 
@@ -58,24 +57,11 @@ const NAV_ITEMS: NavItem[] = [
   },
   { id: 'samba-users', label: 'Usuários e Permissões', icon: Users, requiredPermission: 'users:read' },
   { id: 'logs', label: 'Logs em Tempo Real', icon: Activity, requiredPermission: 'logs:read' },
-  { id: 'rbac', label: 'Acesso e Perfis RBAC', icon: Shield, requiredPermission: 'rbac:manage' },
-  {
-    id: 'backup',
-    label: 'Backup e Restauração',
-    icon: Archive,
-    requiredPermission: 'rbac:manage',
-  },
-  {
-    id: 'tls',
-    label: 'Certificado HTTPS',
-    icon: ShieldCheck,
-    requiredPermission: 'service:control',
-  },
   {
     id: 'system-settings',
     label: 'Configurações do Sistema',
     icon: Settings,
-    requiredPermission: 'service:control',
+    requiredAnyPermissions: ['service:control', 'rbac:manage'],
   },
   {
     id: 'help',
@@ -91,10 +77,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   directories: 'Diretórios e Permissões POSIX',
   'samba-users': 'Usuários Samba e Matriz de Acesso',
   logs: 'Monitoramento de Logs em Tempo Real',
-  rbac: 'Controle de Acesso, Perfis e Grupos',
-  backup: 'Backup e Restauração',
-  tls: 'Certificado HTTPS / TLS',
-  'system-settings': 'Configurações do Sistema (mDNS e Portas)',
+  'system-settings': 'Configurações do Sistema',
   help: 'Ajuda para Conectar aos Compartilhamentos',
 };
 
@@ -155,6 +138,9 @@ export function AppShell({
 
   const visibleItems = NAV_ITEMS.filter((item) => {
     if (item.adminOnly && !isOperatorOrAdmin) return false;
+    if (item.requiredAnyPermissions && item.requiredAnyPermissions.length > 0) {
+      return item.requiredAnyPermissions.some((perm) => hasPermission(perm));
+    }
     return !item.requiredPermission || hasPermission(item.requiredPermission);
   });
 
