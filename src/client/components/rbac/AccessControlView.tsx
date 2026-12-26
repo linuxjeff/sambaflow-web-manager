@@ -33,7 +33,7 @@ import {
   SESSION_MAX_LIFETIME_HOURS,
 } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
-import { apiRequest } from '../../services/api';
+import { apiRequest, buildReauthPayload } from '../../services/api';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import {
   generateStrongPassword,
@@ -85,6 +85,8 @@ export function AccessControlView() {
   const [globalMaxInput, setGlobalMaxInput] = useState<string>(
     String(DEFAULT_MAX_CONCURRENT_SESSIONS)
   );
+  const [globalRequireAdmin2fa, setGlobalRequireAdmin2fa] = useState<boolean>(false);
+  const [globalPolicyReauth, setGlobalPolicyReauth] = useState<string>('');
   const [savingGlobalSession, setSavingGlobalSession] = useState(false);
   const [sessionPolicyUser, setSessionPolicyUser] = useState<AuthenticatedUser | null>(null);
 
@@ -127,6 +129,7 @@ export function AccessControlView() {
       if (res.sessionPolicy) {
         setGlobalIdleInput(String(res.sessionPolicy.sessionIdleTimeoutMinutes));
         setGlobalMaxInput(String(res.sessionPolicy.maxConcurrentSessions));
+        setGlobalRequireAdmin2fa(Boolean(res.sessionPolicy.requireAdminTwoFactor));
       }
     } catch (err) {
       setNotice({
@@ -153,6 +156,13 @@ export function AccessControlView() {
       setNotice({ kind: 'err', text: maxCheck.error });
       return;
     }
+    if (!globalPolicyReauth.trim()) {
+      setNotice({
+        kind: 'err',
+        text: 'Confirme sua senha atual (ou código 2FA) antes de salvar a política global de sessão e segurança.',
+      });
+      return;
+    }
 
     setSavingGlobalSession(true);
     try {
@@ -166,8 +176,11 @@ export function AccessControlView() {
         body: {
           sessionIdleTimeoutMinutes: idleCheck.value,
           maxConcurrentSessions: maxCheck.value,
+          requireAdminTwoFactor: globalRequireAdmin2fa,
+          ...buildReauthPayload(globalPolicyReauth, currentUser?.twoFactorEnabled),
         },
       });
+      setGlobalPolicyReauth('');
       const details: string[] = [];
       if (res.evictedSessionsCount > 0) {
         details.push(`${res.evictedSessionsCount} sessão(ões) excedente(s) encerrada(s)`);
@@ -177,7 +190,7 @@ export function AccessControlView() {
       }
       setNotice({
         kind: 'ok',
-        text: `Padrão global de sessão salvo (${formatIdleLabel(res.sessionPolicy.sessionIdleTimeoutMinutes)} · ${formatConcurrentLabel(res.sessionPolicy.maxConcurrentSessions)}).${details.length > 0 ? ` ${details.join(' e ')}.` : ''}`,
+        text: `Padrão global salvo (${formatIdleLabel(res.sessionPolicy.sessionIdleTimeoutMinutes)} · ${formatConcurrentLabel(res.sessionPolicy.maxConcurrentSessions)} · 2FA p/ admins: ${res.sessionPolicy.requireAdminTwoFactor ? 'obrigatório' : 'opcional'}).${details.length > 0 ? ` ${details.join(' e ')}.` : ''}`,
       });
       await loadRbac();
       await refreshUser({ backgroundSync: true });
@@ -622,14 +635,6 @@ export function AccessControlView() {
                       ? '1 usuário com regra individual'
                       : `${data?.customSessionUsersCount ?? 0} usuários com regra individual`}
                   </span>
-                  <button
-                    type="submit"
-                    disabled={savingGlobalSession || loading}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-60 px-3.5 py-1.5 text-xs font-medium text-white whitespace-nowrap"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    {savingGlobalSession ? 'Salvando...' : 'Salvar padrão global'}
-                  </button>
                 </div>
               </div>
 
@@ -717,6 +722,70 @@ export function AccessControlView() {
                     </span>
                   </div>
                 </div>
+              </div>
+
+              {/* Mandatory Admin 2FA Policy */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={globalRequireAdmin2fa}
+                    onChange={(e) => setGlobalRequireAdmin2fa(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-sky-700 focus:ring-sky-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <ShieldCheck className="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
+                      Exigir 2FA obrigatório para todos os administradores
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Contas com permissão administrativa sem 2FA ativo serão redirecionadas para
+                      configurar o autenticador antes de usar o painel e não poderão desativar o 2FA.
+                    </p>
+                    {currentUser &&
+                      currentUser.id !== 'env-super-admin' &&
+                      !currentUser.twoFactorEnabled && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-1 font-medium">
+                          Ative o 2FA na sua própria conta (menu lateral) antes de habilitar esta
+                          regra para evitar bloqueio.
+                        </p>
+                      )}
+                  </div>
+                </label>
+              </div>
+
+              {/* Admin Identity Confirmation + Save */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1">
+                  <label
+                    htmlFor="global-policy-reauth"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
+                    Confirmar identidade:
+                  </label>
+                  <input
+                    id="global-policy-reauth"
+                    type="password"
+                    autoComplete="current-password"
+                    value={globalPolicyReauth}
+                    onChange={(e) => setGlobalPolicyReauth(e.target.value)}
+                    placeholder={
+                      currentUser?.twoFactorEnabled
+                        ? 'Sua senha atual ou código 2FA (6 dígitos)'
+                        : 'Digite sua senha atual para salvar'
+                    }
+                    className="w-full sm:max-w-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-600/20"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingGlobalSession || loading || !globalPolicyReauth.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 disabled:opacity-60 px-4 py-2 text-xs font-medium text-white whitespace-nowrap"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingGlobalSession ? 'Salvando...' : 'Salvar padrão global'}
+                </button>
               </div>
             </form>
           </section>

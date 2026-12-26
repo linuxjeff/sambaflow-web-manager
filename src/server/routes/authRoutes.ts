@@ -226,6 +226,7 @@ authRouter.post('/login', (req, res) => {
         twoFactorEnabledAt: null,
         twoFactorRecoveryCodesRemaining: 0,
         twoFactorPromptSnoozedUntil: null,
+        twoFactorSetupRequired: false,
         sessionIdleTimeoutMinutes: null,
         maxConcurrentSessions: null,
         effectiveSessionPolicy: resolveEffectiveSessionPolicy({}, getGlobalSessionPolicy()),
@@ -526,6 +527,19 @@ authRouter.post('/change-password', requireAuthAllowPasswordChange, async (req: 
     return;
   }
 
+  const ipPwdRate = checkSlidingRateLimit(
+    `change-pwd-ip:${req.ip || 'unknown'}`,
+    LOGIN_IP_MAX_ATTEMPTS,
+    LOGIN_RATE_WINDOW_MS
+  );
+  if (!ipPwdRate.allowed) {
+    res.setHeader('Retry-After', String(ipPwdRate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas tentativas de alteração de senha a partir deste endereço. Aguarde ${ipPwdRate.retryAfterSeconds}s e tente novamente.`,
+    });
+    return;
+  }
+
   const pwdRate = checkSlidingRateLimit(
     `change-pwd:${req.user.id}`,
     LOGIN_USER_MAX_ATTEMPTS,
@@ -625,6 +639,13 @@ authRouter.post('/2fa/snooze', requireAuth, (req: AuthedRequest, res) => {
   if (!req.user || req.user.id === 'env-super-admin') {
     res.status(400).json({
       error: 'A conta configurada via variável de ambiente não possui preferências persistentes de 2FA.',
+    });
+    return;
+  }
+  if (req.user.twoFactorSetupRequired) {
+    res.status(403).json({
+      error: 'A política de segurança exige 2FA obrigatório para administradores; não é possível adiar.',
+      code: 'TWO_FACTOR_SETUP_REQUIRED',
     });
     return;
   }
@@ -822,6 +843,17 @@ authRouter.post('/2fa/recovery-codes/regenerate', requireAuth, (req: AuthedReque
 authRouter.post('/2fa/disable', requireAuth, (req: AuthedRequest, res) => {
   if (!req.user || req.user.id === 'env-super-admin') {
     res.status(400).json({ error: 'Conta não suportada para 2FA.' });
+    return;
+  }
+  if (
+    getGlobalSessionPolicy().requireAdminTwoFactor &&
+    req.user.effectivePermissions.includes('rbac:manage')
+  ) {
+    res.status(403).json({
+      error:
+        'Não é possível desativar o 2FA enquanto a política de 2FA obrigatório para administradores estiver ativa.',
+      code: 'TWO_FACTOR_MANDATORY',
+    });
     return;
   }
 

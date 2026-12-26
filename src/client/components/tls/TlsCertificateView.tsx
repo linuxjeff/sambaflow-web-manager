@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   FileKey2,
+  KeyRound,
   Lock,
   Network,
   RefreshCw,
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { SystemSettings, TlsCertificateInfo } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
-import { apiDownloadText, apiRequest } from '../../services/api';
+import { apiDownloadText, apiRequest, buildReauthPayload } from '../../services/api';
 
 type SetupMode = 'custom' | 'self-signed';
 
@@ -62,7 +63,7 @@ function formatTargetUrl(protocol: 'http' | 'https', host: string, port: number)
 }
 
 export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => void }) {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
   const [tls, setTls] = useState<TlsCertificateInfo | null>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -87,6 +88,7 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
 
   // Remove / restart actions
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removeReauth, setRemoveReauth] = useState('');
   const [removing, setRemoving] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [restartScheduledUrl, setRestartScheduledUrl] = useState<string | null>(null);
@@ -217,6 +219,13 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
 
   const handleRemoveTls = async () => {
     if (!token || removing) return;
+    if (!removeReauth.trim()) {
+      setNotice({
+        kind: 'err',
+        text: 'Confirme sua senha atual (ou código 2FA) para remover o certificado HTTPS.',
+      });
+      return;
+    }
     setNotice(null);
     setRestartScheduledUrl(null);
     setRemoving(true);
@@ -228,10 +237,12 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
       }>('/api/system/tls', {
         method: 'DELETE',
         token,
+        body: buildReauthPayload(removeReauth, user?.twoFactorEnabled),
       });
       setTls(res.tls);
       setSettings(res.settings);
       setConfirmRemove(false);
+      setRemoveReauth('');
       setNotice({
         kind: res.warning ? 'warn' : 'ok',
         text: res.warning
@@ -547,17 +558,34 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
                 {!confirmRemove ? (
                   <button
                     type="button"
-                    onClick={() => setConfirmRemove(true)}
+                    onClick={() => {
+                      setConfirmRemove(true);
+                      setRemoveReauth('');
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Remover e reativar HTTP
                   </button>
                 ) : (
-                  <div className="inline-flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <KeyRound className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={removeReauth}
+                        onChange={(e) => setRemoveReauth(e.target.value)}
+                        placeholder={
+                          user?.twoFactorEnabled ? 'Senha atual ou código 2FA' : 'Sua senha atual'
+                        }
+                        aria-label="Confirme sua senha atual ou código 2FA"
+                        className="w-52 rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 pl-8 pr-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
                     <button
                       type="button"
-                      disabled={removing}
+                      disabled={removing || !removeReauth.trim()}
                       onClick={() => void handleRemoveTls()}
                       className="rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 px-3 py-1.5 text-xs font-medium text-white"
                     >
@@ -565,7 +593,10 @@ export function TlsCertificateView({ onOpenSettings }: { onOpenSettings?: () => 
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmRemove(false)}
+                      onClick={() => {
+                        setConfirmRemove(false);
+                        setRemoveReauth('');
+                      }}
                       className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300"
                     >
                       Cancelar

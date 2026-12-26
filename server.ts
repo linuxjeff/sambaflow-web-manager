@@ -84,13 +84,31 @@ async function bootstrap(): Promise<void> {
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', serverConfig.trustProxy ? 1 : false);
   app.use(express.json({ limit: '1mb' }));
+
+  const prodCsp = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "connect-src 'self' ws: wss:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+  ].join('; ');
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (isProd) {
+      res.setHeader('Content-Security-Policy', prodCsp);
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    }
     if (useHttps) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -210,9 +228,9 @@ async function bootstrap(): Promise<void> {
       ? stateMdns.hostname
       : DEFAULT_MDNS_HOSTNAME;
 
-  server.listen(listenPort, '0.0.0.0', () => {
+  server.listen(listenPort, serverConfig.bindHost, () => {
     console.log(
-      `[SambaGuard] Escutando em ${activeProtocol}://0.0.0.0:${listenPort} (modo: ${serverConfig.mode}${useHttps ? ', HTTP desativado' : ''})`
+      `[SambaGuard] Escutando em ${activeProtocol}://${serverConfig.bindHost}:${listenPort} (modo: ${serverConfig.mode}${useHttps ? ', HTTP desativado' : ''})`
     );
     void mdnsService
       .start({

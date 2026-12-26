@@ -7,6 +7,7 @@ import {
   sanitizePasswordMaxAgeDays,
   validatePasswordStrength,
 } from '../auth/password.ts';
+import { requireReauth } from '../auth/reauth.ts';
 import { resolveAuthenticatedUser, sanitizePermissions } from '../auth/rbac.ts';
 import {
   type AuthedRequest,
@@ -21,7 +22,7 @@ import {
   validateMaxConcurrentSessions,
   validateSessionIdleTimeout,
 } from '../auth/session.ts';
-import { clearTwoFactorTransientStateForUser } from '../auth/totp.ts';
+import { checkSlidingRateLimit, clearTwoFactorTransientStateForUser } from '../auth/totp.ts';
 import { stateStore } from '../db/store.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import { syncOsSambaPassword } from '../samba/osProvisioner.ts';
@@ -77,6 +78,23 @@ rbacRouter.get('/session-policy', requirePermission('rbac:manage'), (_req, res) 
 });
 
 rbacRouter.put('/session-policy', requirePermission('rbac:manage'), (req: AuthedRequest, res) => {
+  const rate = checkSlidingRateLimit(
+    `rbac:session-policy:${req.user?.id ?? req.ip ?? 'unknown'}`,
+    20,
+    5 * 60 * 1000
+  );
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas alterações de política em sequência. Aguarde ${rate.retryAfterSeconds}s e tente novamente.`,
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+
+  if (!requireReauth(req, res, 'alterar política global de sessão e segurança')) return;
+
+  const before = getGlobalSessionPolicy();
   let nextIdle: number;
   let nextMax: number;
   try {
@@ -89,11 +107,36 @@ rbacRouter.put('/session-policy', requirePermission('rbac:manage'), (req: Authed
     return;
   }
 
-  const before = getGlobalSessionPolicy();
+  let nextRequireAdmin2fa = before.requireAdminTwoFactor;
+  if (req.body?.requireAdminTwoFactor !== undefined) {
+    if (typeof req.body.requireAdminTwoFactor !== 'boolean') {
+      res.status(400).json({
+        error: 'O parâmetro de 2FA obrigatório para administradores deve ser booleano (true/false).',
+      });
+      return;
+    }
+    nextRequireAdmin2fa = req.body.requireAdminTwoFactor;
+  }
+
+  // Prevent locking out the active DB administrator when turning on mandatory admin 2FA
+  if (
+    nextRequireAdmin2fa &&
+    req.user?.id !== 'env-super-admin' &&
+    !req.user?.twoFactorEnabled
+  ) {
+    res.status(400).json({
+      error:
+        'Ative o 2FA na sua própria conta antes de habilitar o 2FA obrigatório para administradores.',
+      code: 'ADMIN_2FA_SELF_LOCKOUT',
+    });
+    return;
+  }
+
   stateStore.update((draft) => {
     draft.systemSettings.sessionPolicy = {
       sessionIdleTimeoutMinutes: nextIdle,
       maxConcurrentSessions: nextMax,
+      requireAdminTwoFactor: nextRequireAdmin2fa,
     };
     draft.systemSettings.updatedAt = new Date().toISOString();
   });
@@ -110,7 +153,7 @@ rbacRouter.put('/session-policy', requirePermission('rbac:manage'), (req: Authed
     username: req.user?.username,
     clientIp: req.ip,
     action: 'rbac.session_policy_updated',
-    message: `Política global de sessão alterada: inatividade (${formatIdlePolicyLabel(before.sessionIdleTimeoutMinutes)} → ${formatIdlePolicyLabel(after.sessionIdleTimeoutMinutes)}), sessões simultâneas (${formatConcurrentPolicyLabel(before.maxConcurrentSessions)} → ${formatConcurrentPolicyLabel(after.maxConcurrentSessions)}).${evictedSessionsCount > 0 ? ` ${evictedSessionsCount} sessão(ões) excedente(s) encerrada(s).` : ''}${idleExpiredCount > 0 ? ` ${idleExpiredCount} sessão(ões) inativa(s) encerrada(s).` : ''}`,
+    message: `Política global alterada: inatividade (${formatIdlePolicyLabel(before.sessionIdleTimeoutMinutes)} → ${formatIdlePolicyLabel(after.sessionIdleTimeoutMinutes)}), sessões simultâneas (${formatConcurrentPolicyLabel(before.maxConcurrentSessions)} → ${formatConcurrentPolicyLabel(after.maxConcurrentSessions)}), 2FA obrigatório p/ admins (${before.requireAdminTwoFactor ? 'ativado' : 'desativado'} → ${after.requireAdminTwoFactor ? 'ativado' : 'desativado'}).${evictedSessionsCount > 0 ? ` ${evictedSessionsCount} sessão(ões) excedente(s) encerrada(s).` : ''}${idleExpiredCount > 0 ? ` ${idleExpiredCount} sessão(ões) inativa(s) encerrada(s).` : ''}`,
   });
 
   res.json({

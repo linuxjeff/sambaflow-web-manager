@@ -1,7 +1,9 @@
 import os from 'node:os';
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import type { ConnectionGuideInfo, SystemSettings } from '../../shared/types.ts';
+import { requireReauth } from '../auth/reauth.ts';
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
+import { checkSlidingRateLimit } from '../auth/totp.ts';
 import { serverConfig } from '../config.ts';
 import { stateStore } from '../db/store.ts';
 import { mdnsService } from '../network/mdnsService.ts';
@@ -32,6 +34,26 @@ import { resolveUserShareAccess } from './filesRoutes.ts';
 export const logsAndSystemRouter = Router();
 
 logsAndSystemRouter.use(requireAuth);
+
+const TLS_RATE_WINDOW_MS = 5 * 60 * 1000;
+const TLS_MAX_ATTEMPTS = 15;
+
+function enforceTlsRateLimit(req: AuthedRequest, res: Response, action: string): boolean {
+  const rate = checkSlidingRateLimit(
+    `tls:${action}:${req.user?.id ?? req.ip ?? 'unknown'}`,
+    TLS_MAX_ATTEMPTS,
+    TLS_RATE_WINDOW_MS
+  );
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas operações TLS em sequência. Aguarde ${rate.retryAfterSeconds}s e tente novamente.`,
+      code: 'RATE_LIMITED',
+    });
+    return false;
+  }
+  return true;
+}
 
 function detectServerLanIps(): string[] {
   const ips: string[] = [];
@@ -86,6 +108,14 @@ const OVERVIEW_ALLOWED_PERMISSIONS = [
 ] as const;
 
 logsAndSystemRouter.get('/system/overview', async (req: AuthedRequest, res) => {
+  if (req.user?.twoFactorSetupRequired) {
+    res.status(403).json({
+      error:
+        'A política de segurança exige autenticação em dois fatores (2FA) ativa para administradores. Configure o 2FA para continuar.',
+      code: 'TWO_FACTOR_SETUP_REQUIRED',
+    });
+    return;
+  }
   const perms = req.user?.effectivePermissions ?? [];
   const canViewOverview = OVERVIEW_ALLOWED_PERMISSIONS.some((p) => perms.includes(p));
   if (!canViewOverview) {
@@ -262,6 +292,7 @@ logsAndSystemRouter.post(
   '/system/tls/upload',
   requirePermission('service:control'),
   async (req: AuthedRequest, res) => {
+    if (!enforceTlsRateLimit(req, res, 'upload')) return;
     try {
       const certPem = typeof req.body?.certPem === 'string' ? req.body.certPem : '';
       const keyPem = typeof req.body?.keyPem === 'string' ? req.body.keyPem : '';
@@ -311,6 +342,7 @@ logsAndSystemRouter.post(
   '/system/tls/self-signed',
   requirePermission('service:control'),
   async (req: AuthedRequest, res) => {
+    if (!enforceTlsRateLimit(req, res, 'self-signed')) return;
     try {
       const state = stateStore.get();
       const mdnsName = state.systemSettings.mdnsName || 'sambaguard';
@@ -379,6 +411,8 @@ logsAndSystemRouter.delete(
   '/system/tls',
   requirePermission('service:control'),
   async (req: AuthedRequest, res) => {
+    if (!enforceTlsRateLimit(req, res, 'delete')) return;
+    if (!requireReauth(req, res, 'remover certificado HTTPS')) return;
     try {
       removeTlsFiles();
       const now = new Date().toISOString();

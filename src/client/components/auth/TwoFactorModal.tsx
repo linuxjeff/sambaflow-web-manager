@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   KeyRound,
+  LogOut,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -61,7 +62,15 @@ function downloadRecoveryCodesFile(username: string, codes: string[]): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function TwoFactorModal({ onClose }: { onClose: () => void }) {
+export function TwoFactorModal({
+  onClose,
+  mandatory = false,
+  onLogout,
+}: {
+  onClose: () => void;
+  mandatory?: boolean;
+  onLogout?: () => void;
+}) {
   const { token, user, updateAuthSession } = useAuth();
 
   // Setup state (when 2FA is not yet enabled)
@@ -88,6 +97,7 @@ export function TwoFactorModal({ onClose }: { onClose: () => void }) {
 
   const isEnvAdmin = user?.id === 'env-super-admin';
   const isEnabled = Boolean(user?.twoFactorEnabled);
+  const lockModal = mandatory && !isEnvAdmin && !isEnabled && !freshRecoveryCodes;
 
   const startSetup = useCallback(async () => {
     if (!token || isEnvAdmin) return;
@@ -296,17 +306,30 @@ export function TwoFactorModal({ onClose }: { onClose: () => void }) {
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {!lockModal && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar"
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         <div className="p-6 space-y-5 max-h-[82vh] overflow-y-auto">
+          {lockModal && (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="leading-relaxed">
+                <strong className="block font-semibold">2FA obrigatório para administradores</strong>
+                A política global de segurança do servidor exige autenticação em dois fatores ativa
+                para contas administrativas. Conclua a ativação abaixo para liberar o acesso ao
+                painel.
+              </div>
+            </div>
+          )}
           {error && (
             <div
               role="alert"
@@ -726,13 +749,26 @@ export function TwoFactorModal({ onClose }: { onClose: () => void }) {
                       />
                     </div>
                     <div className="flex items-center justify-end gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={onClose}
-                        className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
-                      >
-                        Cancelar
-                      </button>
+                      {lockModal ? (
+                        onLogout && (
+                          <button
+                            type="button"
+                            onClick={onLogout}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                          >
+                            <LogOut className="h-3.5 w-3.5" />
+                            Sair da conta
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          Cancelar
+                        </button>
+                      )}
                       <button
                         type="submit"
                         disabled={submitting || confirmCode.length !== 6}

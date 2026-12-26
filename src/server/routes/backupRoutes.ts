@@ -5,7 +5,9 @@ import type {
   BackupRemoteType,
   BackupScheduleFrequency,
 } from '../../shared/types.ts';
+import { requireReauth } from '../auth/reauth.ts';
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
+import { checkSlidingRateLimit } from '../auth/totp.ts';
 import {
   commitRestore,
   consumeDownloadTicket,
@@ -62,6 +64,26 @@ const GDRIVE_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/;
 const ONEDRIVE_TENANT_RE = /^[a-zA-Z0-9.-]{1,100}$/;
 const ONEDRIVE_DRIVE_ID_RE = /^[a-zA-Z0-9!._-]{2,128}$/;
 const MEGA_REGION_RE = /^[a-z0-9-]{2,40}$/;
+const BACKUP_RATE_WINDOW_MS = 5 * 60 * 1000;
+
+function enforceBackupRateLimit(
+  req: AuthedRequest,
+  res: express.Response,
+  bucket: string,
+  maxAttempts: number
+): boolean {
+  const key = `backup:${bucket}:${req.user?.id ?? req.ip ?? 'unknown'}`;
+  const rate = checkSlidingRateLimit(key, maxAttempts, BACKUP_RATE_WINDOW_MS);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Muitas solicitações para esta operação de backup. Aguarde ${rate.retryAfterSeconds}s e tente novamente.`,
+      code: 'RATE_LIMITED',
+    });
+    return false;
+  }
+  return true;
+}
 
 // --- 1. Native Streaming Download via Short-Lived Single-Use Ticket (no session token in URL) ---
 
@@ -183,6 +205,7 @@ backupRouter.get('/overview', (_req, res) => {
 });
 
 backupRouter.post('/download-ticket', (req: AuthedRequest, res) => {
+  if (!enforceBackupRateLimit(req, res, 'download-ticket', 20)) return;
   try {
     const mode: 'stream' | 'local' = req.body?.mode === 'local' ? 'local' : 'stream';
     const encrypt = Boolean(req.body?.encrypt);
@@ -217,6 +240,7 @@ backupRouter.post('/download-ticket', (req: AuthedRequest, res) => {
 // --- 2. Chunked Restore Upload & Validation ---
 
 backupRouter.post('/restore/init', async (req: AuthedRequest, res) => {
+  if (!enforceBackupRateLimit(req, res, 'restore-init', 10)) return;
   try {
     const filename = typeof req.body?.filename === 'string' ? req.body.filename : 'backup.zip';
     const totalSize = Number(req.body?.totalSize);
@@ -266,6 +290,7 @@ backupRouter.put(
 );
 
 backupRouter.post('/restore/inspect/:uploadId', async (req: AuthedRequest, res) => {
+  if (!enforceBackupRateLimit(req, res, 'restore-inspect', 20)) return;
   try {
     const uploadId = String(req.params.uploadId || '');
     const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
@@ -283,6 +308,7 @@ backupRouter.post('/restore/inspect/:uploadId', async (req: AuthedRequest, res) 
 });
 
 backupRouter.post('/restore/commit/:uploadId', async (req: AuthedRequest, res) => {
+  if (!requireReauth(req, res, 'restaurar backup enviado')) return;
   try {
     const uploadId = String(req.params.uploadId || '');
     const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
@@ -637,6 +663,7 @@ async function buildMergedRemoteConfig(
 }
 
 backupRouter.put('/remote', async (req: AuthedRequest, res) => {
+  if (!requireReauth(req, res, 'alterar destino remoto de backup')) return;
   try {
     const current = loadBackupConfig().remote;
     const { next } = await buildMergedRemoteConfig(current, req.body ?? {});
@@ -662,6 +689,7 @@ backupRouter.put('/remote', async (req: AuthedRequest, res) => {
 });
 
 backupRouter.post('/remote/test', async (req: AuthedRequest, res) => {
+  if (!enforceBackupRateLimit(req, res, 'remote-test', 20)) return;
   try {
     const current = loadBackupConfig().remote;
     const hasDraft = req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0;
@@ -684,6 +712,7 @@ backupRouter.post('/remote/test', async (req: AuthedRequest, res) => {
 });
 
 backupRouter.post('/remote/push', async (req: AuthedRequest, res) => {
+  if (!enforceBackupRateLimit(req, res, 'remote-push', 10)) return;
   try {
     const passwordOverride =
       typeof req.body?.password === 'string' && req.body.password.length > 0
@@ -859,6 +888,7 @@ backupRouter.post('/local/run', async (req: AuthedRequest, res) => {
 });
 
 backupRouter.post('/local/:id/restore', async (req: AuthedRequest, res) => {
+  if (!requireReauth(req, res, 'restaurar cópia local de backup')) return;
   try {
     const localBackupId = String(req.params.id || '');
     const password = typeof req.body?.password === 'string' ? req.body.password : undefined;

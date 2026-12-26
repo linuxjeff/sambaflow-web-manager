@@ -56,6 +56,17 @@ export class ApiError extends Error {
   }
 }
 
+export function buildReauthPayload(
+  secret: string,
+  twoFactorEnabled?: boolean
+): { reauthPassword?: string; reauthTotpCode?: string } {
+  const digits = secret.trim().replace(/[\s-]+/g, '');
+  if (twoFactorEnabled && /^\d{6}$/.test(digits)) {
+    return { reauthTotpCode: digits };
+  }
+  return { reauthPassword: secret };
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {

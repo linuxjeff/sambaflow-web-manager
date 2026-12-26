@@ -118,6 +118,11 @@ export function resolveAuthenticatedUser(
     { sessionIdleTimeoutMinutes, maxConcurrentSessions },
     resolvedGlobalPolicy
   );
+  const twoFactorSetupRequired = Boolean(
+    resolvedGlobalPolicy?.requireAdminTwoFactor &&
+      permSet.has('rbac:manage') &&
+      !twoFactorEnabled
+  );
 
   return {
     ...safeUser,
@@ -133,6 +138,7 @@ export function resolveAuthenticatedUser(
     twoFactorEnabledAt,
     twoFactorRecoveryCodesRemaining,
     twoFactorPromptSnoozedUntil,
+    twoFactorSetupRequired,
     sessionIdleTimeoutMinutes,
     maxConcurrentSessions,
     effectiveSessionPolicy,

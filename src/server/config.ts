@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 
 export interface ServerConfig {
   port: number;
   httpsPort: number;
+  bindHost: string;
+  trustProxy: boolean;
   tlsEnabledEnv: boolean | null;
   mode: 'system' | 'sandbox';
   dataDir: string;
@@ -97,9 +100,22 @@ export function loadConfig(): ServerConfig {
   const hasBackupEncryptionKeyEnv = envBackupKey.length >= 16;
   const backupEncryptionKey = hasBackupEncryptionKeyEnv ? envBackupKey : sessionSecret;
 
+  const rawBindHost = (process.env.BIND_HOST || '').trim();
+  const bindHost = rawBindHost && net.isIP(rawBindHost) !== 0 ? rawBindHost : '0.0.0.0';
+  if (rawBindHost && bindHost === '0.0.0.0' && rawBindHost !== '0.0.0.0') {
+    console.warn(
+      `[SambaGuard] BIND_HOST inválido ("${rawBindHost}"). Utilizando fallback seguro 0.0.0.0.`
+    );
+  }
+
+  const rawTrustProxy = (process.env.TRUST_PROXY || '').trim().toLowerCase();
+  const trustProxy = rawTrustProxy === 'true' || rawTrustProxy === '1';
+
   return {
     port,
     httpsPort,
+    bindHost,
+    trustProxy,
     tlsEnabledEnv,
     mode,
     dataDir,

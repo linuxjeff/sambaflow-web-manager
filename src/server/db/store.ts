@@ -51,6 +51,7 @@ export interface StoredSystemSettings {
 export const DEFAULT_GLOBAL_SESSION_POLICY: GlobalSessionPolicy = {
   sessionIdleTimeoutMinutes: DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
   maxConcurrentSessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
+  requireAdminTwoFactor: false,
 };
 
 export interface PersistedState {
@@ -317,6 +318,9 @@ class StateStore {
         typeof parsed.systemSettings.sessionPolicy.maxConcurrentSessions !== 'number'
       ) {
         parsed.systemSettings.sessionPolicy = { ...DEFAULT_GLOBAL_SESSION_POLICY };
+        migrated = true;
+      } else if (typeof parsed.systemSettings.sessionPolicy.requireAdminTwoFactor !== 'boolean') {
+        parsed.systemSettings.sessionPolicy.requireAdminTwoFactor = false;
         migrated = true;
       }
     }

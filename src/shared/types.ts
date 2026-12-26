@@ -146,6 +146,7 @@ export type SessionTerminationCode =
 export interface GlobalSessionPolicy {
   sessionIdleTimeoutMinutes: number; // 0 = disabled (max 12h lifetime only), or 5..720
   maxConcurrentSessions: number; // 0 = unlimited, or 1..20
+  requireAdminTwoFactor: boolean; // true = administrators with rbac:manage must activate 2FA
 }
 
 export interface EffectiveSessionPolicy {
@@ -188,6 +189,7 @@ export interface AuthenticatedUser extends PanelUser {
   twoFactorEnabledAt: string | null;
   twoFactorRecoveryCodesRemaining: number;
   twoFactorPromptSnoozedUntil: string | null;
+  twoFactorSetupRequired: boolean;
   sessionIdleTimeoutMinutes: number | null;
   maxConcurrentSessions: number | null;
   effectiveSessionPolicy: EffectiveSessionPolicy;

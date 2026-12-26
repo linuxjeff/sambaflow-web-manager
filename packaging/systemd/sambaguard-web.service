@@ -16,14 +16,22 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 
-# Hardening compativel com Debian 13 e Ubuntu 26.04
+# Hardening compativel com Debian 13, Ubuntu 26.04 e helper sudo restrito
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+UMask=0027
+ProtectSystem=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
 RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

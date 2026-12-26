@@ -210,6 +210,7 @@ export function getGlobalSessionPolicy(): GlobalSessionPolicy {
       typeof sp?.maxConcurrentSessions === 'number'
         ? sp.maxConcurrentSessions
         : DEFAULT_MAX_CONCURRENT_SESSIONS,
+    requireAdminTwoFactor: Boolean(sp?.requireAdminTwoFactor),
   };
 }
 
@@ -584,6 +585,7 @@ export function authenticateTokenDetailed(
       twoFactorEnabledAt: null,
       twoFactorRecoveryCodesRemaining: 0,
       twoFactorPromptSnoozedUntil: null,
+      twoFactorSetupRequired: false,
       sessionIdleTimeoutMinutes: null,
       maxConcurrentSessions: null,
       effectiveSessionPolicy,
@@ -705,6 +707,14 @@ export function requirePermission(permission: PermissionKey) {
       res.status(403).json({
         error: 'Troca obrigatória de senha pendente.',
         code: 'PASSWORD_CHANGE_REQUIRED',
+      });
+      return;
+    }
+    if (req.user.twoFactorSetupRequired) {
+      res.status(403).json({
+        error:
+          'A política de segurança exige autenticação em dois fatores (2FA) ativa para administradores. Configure o 2FA para continuar.',
+        code: 'TWO_FACTOR_SETUP_REQUIRED',
       });
       return;
     }

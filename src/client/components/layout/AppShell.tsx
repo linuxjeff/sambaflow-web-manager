@@ -122,8 +122,13 @@ export function AppShell({
   const [pwdBusy, setPwdBusy] = useState(false);
   const [pwdFeedback, setPwdFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const mandatoryTwoFactor = Boolean(
+    user && user.id !== 'env-super-admin' && user.twoFactorSetupRequired
+  );
+
   const shouldShowTwoFactorBanner = Boolean(
     user &&
+      !mandatoryTwoFactor &&
       user.id !== 'env-super-admin' &&
       !user.twoFactorEnabled &&
       (!user.twoFactorPromptSnoozedUntil ||
@@ -297,10 +302,12 @@ export function AppShell({
               className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
                 user?.twoFactorEnabled
                   ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                  : mandatoryTwoFactor
+                    ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
               }`}
             >
-              {user?.twoFactorEnabled ? 'Ativo' : 'Inativo'}
+              {user?.twoFactorEnabled ? 'Ativo' : mandatoryTwoFactor ? 'Obrigatório' : 'Inativo'}
             </span>
           </button>
 
@@ -490,9 +497,15 @@ export function AppShell({
         </main>
       </div>
 
-      {twoFactorModalOpen && (
+      {(twoFactorModalOpen || mandatoryTwoFactor) && (
         <Suspense fallback={null}>
-          <TwoFactorModal onClose={() => setTwoFactorModalOpen(false)} />
+          <TwoFactorModal
+            mandatory={mandatoryTwoFactor}
+            onLogout={() => void logout()}
+            onClose={() => {
+              if (!mandatoryTwoFactor) setTwoFactorModalOpen(false);
+            }}
+          />
         </Suspense>
       )}
 
