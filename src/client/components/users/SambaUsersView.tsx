@@ -26,9 +26,13 @@ import {
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
+import {
+  CreateSambaUserWizardModal,
+  type SimpleShareAccess,
+  type WizardCreatedPayload,
+} from './CreateSambaUserWizardModal';
 
 type AccessLevel = 'none' | 'read' | 'write' | 'admin';
-type SimpleShareAccess = 'none' | 'read' | 'write';
 
 const PASSWORD_AGE_PRESETS = [
   { label: '15d', days: 15 },
@@ -140,6 +144,7 @@ export function SambaUsersView() {
   const [users, setUsers] = useState<SambaUserAccount[]>([]);
   const [groups, setGroups] = useState<SambaGroup[]>([]);
   const [shares, setShares] = useState<SambaShare[]>([]);
+  const [shareRootPath, setShareRootPath] = useState<string>('/srv/samba');
   const [webAccessUsernames, setWebAccessUsernames] = useState<string[]>([]);
   const [twoFactorStatusByUsername, setTwoFactorStatusByUsername] = useState<
     Record<string, { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }>
@@ -151,7 +156,10 @@ export function SambaUsersView() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Simplified Create/Edit user modal
+  // Step-by-step wizard for new users
+  const [createWizardOpen, setCreateWizardOpen] = useState(false);
+
+  // Edit existing user modal
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<SambaUserAccount | null>(null);
   const [usernameTouched, setUsernameTouched] = useState(false);
@@ -172,6 +180,8 @@ export function SambaUsersView() {
     username: string;
     webAccess: boolean;
     mustChangePassword: boolean;
+    createdShareName?: string;
+    accessibleSharesCount?: number;
     warning?: string;
   } | null>(null);
   const [copiedLogin, setCopiedLogin] = useState(false);
@@ -183,6 +193,7 @@ export function SambaUsersView() {
   const [gDescription, setGDescription] = useState('');
 
   const canWriteUsers = hasPermission('users:write');
+  const canWriteShares = hasPermission('shares:write');
   const canManageMatrix = hasPermission('permissions:manage');
   const canManageRbac = hasPermission('rbac:manage');
 
@@ -194,6 +205,7 @@ export function SambaUsersView() {
         users: SambaUserAccount[];
         groups: SambaGroup[];
         shares: SambaShare[];
+        shareRootPath?: string;
         webAccessUsernames?: string[];
         twoFactorStatusByUsername?: Record<
           string,
@@ -203,6 +215,7 @@ export function SambaUsersView() {
       setUsers(res.users);
       setGroups(res.groups);
       setShares(res.shares);
+      if (res.shareRootPath) setShareRootPath(res.shareRootPath);
       setWebAccessUsernames(res.webAccessUsernames ?? []);
       setTwoFactorStatusByUsername(res.twoFactorStatusByUsername ?? {});
       setSelectedShareId((prev) => prev || res.shares[0]?.id || '');
@@ -221,26 +234,20 @@ export function SambaUsersView() {
   }, [loadAll]);
 
   const openCreateUser = () => {
-    setEditingUser(null);
-    setUsernameTouched(false);
-    setUUsername('');
-    setUFullName('');
-    setUPassword('');
-    setUConfirmPassword('');
-    setShowUserPassword(false);
-    setModalError(null);
-    setUGroups(groups[0]?.name ? [groups[0].name] : []);
-    setUEnabled(true);
-    setUPasswordMaxAgeDays(30);
-    setUMustChangePassword(true);
-    setUEnableWebAccess(true);
-    const initialAccess: Record<string, SimpleShareAccess> = {};
-    for (const s of shares) {
-      initialAccess[s.id] = 'none';
-    }
-    setUShareAccess(initialAccess);
-    setShowAdvancedUser(false);
-    setUserModalOpen(true);
+    setCreateWizardOpen(true);
+  };
+
+  const handleWizardCreated = async (summary: WizardCreatedPayload) => {
+    setCreateWizardOpen(false);
+    setCopiedLogin(false);
+    setCreatedSummary(summary);
+    setNotice({
+      kind: 'ok',
+      text: `Usuário "${summary.username}" criado${
+        summary.createdShareName ? ` com compartilhamento dedicado [${summary.createdShareName}]` : ''
+      }${summary.webAccess ? ' (Web + SMB)' : ' (somente SMB)'}.`,
+    });
+    await loadAll();
   };
 
   const openEditUser = (u: SambaUserAccount, forceEnableWeb = false) => {
@@ -547,6 +554,25 @@ export function SambaUsersView() {
                     : 'Acesso Web ativo e liberado para entrada imediata.'
                   : 'Conta criada somente para SMB (sem login Web). Para liberar acesso Web, clique em Ativar Web.'}
               </div>
+              {(createdSummary.createdShareName ||
+                typeof createdSummary.accessibleSharesCount === 'number') && (
+                <div className="text-xs text-slate-700 dark:text-slate-300">
+                  {createdSummary.createdShareName && (
+                    <span>
+                      Compartilhamento dedicado{' '}
+                      <strong className="font-mono text-sky-800 dark:text-sky-300">
+                        [{createdSummary.createdShareName}]
+                      </strong>{' '}
+                      criado.{' '}
+                    </span>
+                  )}
+                  {typeof createdSummary.accessibleSharesCount === 'number' && (
+                    <span>
+                      Total de pastas acessíveis: <strong>{createdSummary.accessibleSharesCount}</strong>.
+                    </span>
+                  )}
+                </div>
+              )}
               {createdSummary.warning && (
                 <div className="text-xs text-amber-700 dark:text-amber-400">
                   {createdSummary.warning}
@@ -957,7 +983,21 @@ export function SambaUsersView() {
         </section>
       )}
 
-      {/* Simplified User Create / Edit Modal */}
+      {/* Step-by-Step New Samba User Wizard */}
+      {createWizardOpen && token && (
+        <CreateSambaUserWizardModal
+          token={token}
+          existingUsers={users}
+          groups={groups}
+          shares={shares}
+          shareRootPath={shareRootPath}
+          canWriteShares={canWriteShares}
+          onClose={() => setCreateWizardOpen(false)}
+          onCreated={handleWizardCreated}
+        />
+      )}
+
+      {/* Edit Existing User Modal */}
       {userModalOpen && (
         <div
           role="dialog"

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Router } from 'express';
+import type { SambaShare } from '../../shared/types.ts';
 import {
   DEFAULT_PASSWORD_MAX_AGE_DAYS,
   hashPassword,
@@ -13,6 +15,7 @@ import {
   cleanupDelegatedFileStaging,
   getEffectiveSmbShares,
 } from '../samba/delegationManager.ts';
+import { resolveConfinedPath } from '../samba/directoryManager.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import {
   deleteOsSambaUser,
@@ -21,7 +24,7 @@ import {
   reloadSmbdService,
   syncOsShareDirectory,
 } from '../samba/osProvisioner.ts';
-import { sanitizePrincipalList, writeSmbConf } from '../samba/smbConfParser.ts';
+import { sanitizePrincipalList, validateShareName, writeSmbConf } from '../samba/smbConfParser.ts';
 
 export const sambaUsersRouter = Router();
 
@@ -137,6 +140,7 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
     shares: state.shares,
     webAccessUsernames,
     twoFactorStatusByUsername,
+    shareRootPath: resolveConfinedPath(),
   });
 });
 
@@ -191,6 +195,92 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
   const groups = Array.from(
     new Set([primaryGroup, ...requestedGroups].filter((g) => g && validGroupNames.has(g)))
   );
+
+  // Optional personal/dedicated Samba share created atomically alongside the user
+  let newPersonalShare: SambaShare | null = null;
+  const rawPersonalShare = req.body?.personalShare;
+  if (rawPersonalShare && typeof rawPersonalShare === 'object' && rawPersonalShare.enabled === true) {
+    if (!req.user?.effectivePermissions.includes('shares:write')) {
+      res.status(403).json({
+        error: 'Você não tem permissão para criar compartilhamentos Samba.',
+      });
+      return;
+    }
+
+    const shareName = String(rawPersonalShare.name || '').trim();
+    const shareNameErr = validateShareName(shareName);
+    if (shareNameErr) {
+      res.status(400).json({ error: `Compartilhamento: ${shareNameErr}` });
+      return;
+    }
+    if (state.shares.some((s) => s.name.toLowerCase() === shareName.toLowerCase())) {
+      res.status(409).json({
+        error: `O compartilhamento "[${shareName}]" já existe. Escolha outro nome para a pasta do usuário.`,
+      });
+      return;
+    }
+
+    let resolvedSharePath: string;
+    try {
+      const folderArg = String(rawPersonalShare.folderName || shareName).trim() || shareName;
+      resolvedSharePath = resolveConfinedPath(folderArg);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Caminho da pasta do compartilhamento inválido.',
+      });
+      return;
+    }
+
+    const shareReadOnly = Boolean(rawPersonalShare.readOnly);
+    const shareBrowseable = rawPersonalShare.browseable !== false;
+    const includeSelectedGroups = Boolean(rawPersonalShare.includeSelectedGroups);
+    const shareComment = String(rawPersonalShare.comment ?? `Pasta pessoal de ${fullName}`)
+      .replace(/[\r\n]/g, ' ')
+      .trim()
+      .slice(0, 140);
+
+    const sharePrincipals = sanitizePrincipalList([
+      username,
+      ...(includeSelectedGroups ? groups.map((g) => `@${g}`) : []),
+    ]);
+
+    newPersonalShare = {
+      id: `share-${crypto.randomUUID().slice(0, 8)}`,
+      name: shareName,
+      path: resolvedSharePath,
+      comment: shareComment,
+      browseable: shareBrowseable,
+      readOnly: shareReadOnly,
+      guestOk: false,
+      validUsers: sharePrincipals,
+      writeList: shareReadOnly ? [] : sharePrincipals,
+      readList: shareReadOnly ? sharePrincipals : [],
+      adminUsers: [],
+      createMask: '0660',
+      directoryMask: '0770',
+      forceGroup: includeSelectedGroups && groups[0] ? groups[0] : '',
+      inheritAcls: true,
+      vfsObjects: ['full_audit'],
+      enabled: true,
+      expiresAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      if (!fs.existsSync(resolvedSharePath)) {
+        fs.mkdirSync(resolvedSharePath, { recursive: true, mode: 0o775 });
+      }
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? `Não foi possível criar o diretório físico do compartilhamento: ${err.message}`
+            : 'Não foi possível criar o diretório físico do compartilhamento.',
+      });
+      return;
+    }
+  }
+
   const nextUid = Math.max(1000, ...state.sambaUsers.map((u) => u.unixUid)) + 1;
   const now = new Date().toISOString();
 
@@ -218,6 +308,11 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
       if (created.groups.includes(grp.name) && !grp.members.includes(username)) {
         grp.members.push(username);
       }
+    }
+
+    if (newPersonalShare) {
+      draft.shares.push(newPersonalShare);
+      smbConfChanged = true;
     }
 
     if (applyUserShareAccess(draft.shares, username, req.body?.shareAccess)) {
@@ -276,6 +371,7 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
     const updatedState = stateStore.get();
     for (const share of updatedState.shares) {
       if (
+        share.id === newPersonalShare?.id ||
         share.validUsers.includes(username) ||
         share.writeList.includes(username) ||
         share.readList.includes(username)
@@ -295,13 +391,25 @@ sambaUsersRouter.post('/users', requirePermission('users:write'), async (req: Au
     level: 'audit',
     username: req.user?.username,
     action: 'samba_user.created',
-    message: `Usuário "${username}" (UID ${nextUid}) criado no Linux/Samba${webAccountLinked ? ' com acesso Web habilitado' : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
+    message: `Usuário "${username}" (UID ${nextUid}) criado no Linux/Samba${webAccountLinked ? ' com acesso Web habilitado' : ''}${newPersonalShare ? ` e compartilhamento dedicado [${newPersonalShare.name}]` : ''} (validade senha: ${passwordMaxAgeDays > 0 ? `${passwordMaxAgeDays}d` : 'sem expiração'}, troca 1º acesso: ${mustChangePassword ? 'sim' : 'não'}).`,
   });
+
+  if (newPersonalShare) {
+    logEngine.record({
+      source: 'smbd',
+      level: 'audit',
+      username: req.user?.username,
+      share: newPersonalShare.name,
+      action: 'share.created',
+      message: `Compartilhamento [${newPersonalShare.name}] criado automaticamente no cadastro de "${username}" apontando para ${newPersonalShare.path}.`,
+    });
+  }
 
   res.status(201).json({
     user: created,
     webAccountLinked,
     loginUsername: username,
+    createdShare: newPersonalShare,
     warning,
   });
 });
