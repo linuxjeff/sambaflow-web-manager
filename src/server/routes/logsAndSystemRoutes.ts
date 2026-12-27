@@ -1,11 +1,22 @@
 import os from 'node:os';
 import { Router, type Response } from 'express';
-import type { ConnectionGuideInfo, SystemSettings } from '../../shared/types.ts';
+import {
+  DEFAULT_LOG_RETENTION_DAYS,
+  MAX_LOG_RETENTION_DAYS,
+  MIN_LOG_RETENTION_DAYS,
+  type ConnectionGuideInfo,
+  type LogViewMode,
+  type SystemSettings,
+} from '../../shared/types.ts';
+import {
+  formatDetailedLogExportLine,
+  formatSimpleLogExportLine,
+} from '../../shared/logFormatting.ts';
 import { requireReauth } from '../auth/reauth.ts';
 import { type AuthedRequest, requireAuth, requirePermission } from '../auth/session.ts';
 import { checkSlidingRateLimit } from '../auth/totp.ts';
 import { serverConfig } from '../config.ts';
-import { stateStore } from '../db/store.ts';
+import { createDefaultLogRetentionConfig, stateStore } from '../db/store.ts';
 import { mdnsService } from '../network/mdnsService.ts';
 import { logEngine } from '../samba/logWatcher.ts';
 import {
@@ -517,23 +528,154 @@ logsAndSystemRouter.post(
 );
 
 logsAndSystemRouter.get('/logs', requirePermission('logs:read'), (req, res) => {
-  const limit = Number(req.query.limit || 200);
+  const rawLimit = Number(req.query.limit || 200);
+  const limit = Number.isFinite(rawLimit) ? rawLimit : 200;
   const source = typeof req.query.source === 'string' ? req.query.source : 'all';
   const level = typeof req.query.level === 'string' ? req.query.level : 'all';
   const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const rawDays = typeof req.query.days === 'string' ? req.query.days.trim().toLowerCase() : '';
+
+  if (rawDays) {
+    const daysParam: number | 'all' =
+      rawDays === 'all' ? 'all' : Math.max(1, Number.parseInt(rawDays, 10) || DEFAULT_LOG_RETENTION_DAYS);
+    const entries = logEngine.queryLogs({
+      days: daysParam,
+      limit: Math.min(Math.max(limit, 1), 5000),
+      source,
+      level,
+      search,
+    });
+    res.json({ entries, retentionDays: logEngine.getRetentionDays() });
+    return;
+  }
 
   const entries = logEngine.getRecent({ limit, source, level, search });
-  res.json({ entries });
+  res.json({ entries, retentionDays: logEngine.getRetentionDays() });
 });
 
-logsAndSystemRouter.get('/logs/export', requirePermission('logs:read'), (_req, res) => {
-  const entries = logEngine.getRecent({ limit: 500 });
-  const lines = entries.map(
-    (e) =>
-      `${e.timestamp} [${e.source.toUpperCase()}] [${e.level.toUpperCase()}] ${e.action}${e.username ? ` user=${e.username}` : ''}${e.share ? ` share=${e.share}` : ''} — ${e.message}`
+logsAndSystemRouter.get('/logs/settings', requirePermission('logs:read'), (req: AuthedRequest, res) => {
+  const state = stateStore.get();
+  const settings = state.systemSettings.logRetention ?? createDefaultLogRetentionConfig();
+  const perms = req.user?.effectivePermissions ?? [];
+  const canConfigure = perms.includes('service:control') || perms.includes('rbac:manage');
+
+  res.json({
+    settings,
+    stats: logEngine.getStorageStats(),
+    canConfigure,
+  });
+});
+
+logsAndSystemRouter.put('/logs/settings', (req: AuthedRequest, res) => {
+  const perms = req.user?.effectivePermissions ?? [];
+  if (!perms.includes('service:control') && !perms.includes('rbac:manage')) {
+    res.status(403).json({
+      error: 'Permissão insuficiente para alterar a retenção de logs (requer service:control ou rbac:manage).',
+    });
+    return;
+  }
+
+  const rawDays = Number(req.body?.retentionDays);
+  if (
+    !Number.isInteger(rawDays) ||
+    rawDays < MIN_LOG_RETENTION_DAYS ||
+    rawDays > MAX_LOG_RETENTION_DAYS
+  ) {
+    res.status(400).json({
+      error: `A retenção de logs deve ser um número inteiro entre ${MIN_LOG_RETENTION_DAYS} e ${MAX_LOG_RETENTION_DAYS} dias.`,
+    });
+    return;
+  }
+
+  const rawMode = req.body?.defaultViewMode;
+  const current = stateStore.get().systemSettings.logRetention ?? createDefaultLogRetentionConfig();
+  const defaultViewMode: LogViewMode =
+    rawMode === 'simple' || rawMode === 'detailed' ? rawMode : current.defaultViewMode;
+
+  const now = new Date().toISOString();
+  const nextSettings = {
+    retentionDays: rawDays,
+    defaultViewMode,
+    updatedAt: now,
+  };
+
+  stateStore.update((draft) => {
+    draft.systemSettings.logRetention = nextSettings;
+    draft.systemSettings.updatedAt = now;
+  });
+
+  const { prunedFiles } = logEngine.configureRetention(rawDays);
+
+  logEngine.record({
+    source: 'panel',
+    level: 'audit',
+    username: req.user?.username,
+    clientIp: req.ip,
+    action: 'logs.retention_updated',
+    message: `Retenção de logs configurada para ${rawDays} ${rawDays === 1 ? 'dia' : 'dias'} (modelo padrão: ${defaultViewMode === 'detailed' ? 'Detalhado' : 'Simplificado'}${prunedFiles > 0 ? `, ${prunedFiles} arquivo(s) antigo(s) removido(s)` : ''}).`,
+  });
+
+  res.json({
+    settings: nextSettings,
+    stats: logEngine.getStorageStats(),
+    prunedFiles,
+    canConfigure: true,
+  });
+});
+
+logsAndSystemRouter.get('/logs/export', requirePermission('logs:read'), (req, res) => {
+  const mode: LogViewMode = req.query.mode === 'simple' ? 'simple' : 'detailed';
+  const format = req.query.format === 'json' ? 'json' : 'log';
+  const source = typeof req.query.source === 'string' ? req.query.source : 'all';
+  const level = typeof req.query.level === 'string' ? req.query.level : 'all';
+  const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const rawDays = typeof req.query.days === 'string' ? req.query.days.trim().toLowerCase() : 'all';
+  const daysParam: number | 'all' =
+    rawDays === 'all' || !rawDays
+      ? 'all'
+      : Math.max(1, Number.parseInt(rawDays, 10) || logEngine.getRetentionDays());
+
+  const entries = logEngine.queryLogs({
+    days: daysParam,
+    limit: 20_000,
+    source,
+    level,
+    search,
+  });
+
+  const periodTag = daysParam === 'all' ? `${logEngine.getRetentionDays()}d` : `${daysParam}d`;
+
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="sambaguard-logs-detalhado-${periodTag}.json"`
+    );
+    res.send(
+      JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          retentionDays: logEngine.getRetentionDays(),
+          mode: 'detailed',
+          count: entries.length,
+          entries,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const lines = entries.map((e) =>
+    mode === 'simple' ? formatSimpleLogExportLine(e) : formatDetailedLogExportLine(e)
   );
+  const modeSlug = mode === 'simple' ? 'simplificado' : 'detalhado';
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="sambaguard-logs.log"');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="sambaguard-logs-${modeSlug}-${periodTag}.log"`
+  );
   res.send(lines.join('\n'));
 });
 

@@ -342,17 +342,40 @@ export interface WebFileEntry {
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'audit';
 export type LogSource = 'smbd' | 'nmbd' | 'audit' | 'systemd' | 'panel';
+export type LogViewMode = 'simple' | 'detailed';
+
+export const DEFAULT_LOG_RETENTION_DAYS = 7;
+export const MIN_LOG_RETENTION_DAYS = 1;
+export const MAX_LOG_RETENTION_DAYS = 365;
+
+export interface LogRetentionConfig {
+  retentionDays: number; // padrão = 7 (1 semana), intervalo 1..365
+  defaultViewMode: LogViewMode;
+  updatedAt: string;
+}
+
+export interface LogStorageStats {
+  storedDaysCount: number;
+  totalEventsStored: number;
+  totalSizeBytes: number;
+  oldestTimestamp: string | null;
+  newestTimestamp: string | null;
+  logDirPath: string;
+}
 
 export interface LogEntry {
   id: string;
   timestamp: string;
   source: LogSource;
   level: LogLevel;
+  action: string;
+  message: string;
   clientIp?: string;
   username?: string;
   share?: string;
-  action: string;
-  message: string;
+  host?: string;
+  pid?: number;
+  details?: Record<string, unknown>;
 }
 
 export interface ServiceStatus {

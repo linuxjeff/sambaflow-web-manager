@@ -52,6 +52,9 @@ async function bootstrap(): Promise<void> {
 
   const isProd = process.env.NODE_ENV === 'production';
   const state = stateStore.get();
+  if (state.systemSettings.logRetention?.retentionDays) {
+    logEngine.configureRetention(state.systemSettings.logRetention.retentionDays);
+  }
   const wantHttps =
     isProd &&
     (serverConfig.tlsEnabledEnv !== null

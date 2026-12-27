@@ -4,10 +4,12 @@ import path from 'node:path';
 import {
   type AccessGroup,
   type AdminProfile,
+  DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_MAX_CONCURRENT_SESSIONS,
   DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES,
   type DelegatedShareGrant,
   type GlobalSessionPolicy,
+  type LogRetentionConfig,
   type PanelUser,
   type PermissionKey,
   type SambaGlobalConfig,
@@ -45,6 +47,7 @@ export interface StoredSystemSettings {
   httpsPort: number;
   tls: StoredTlsSettings;
   sessionPolicy: GlobalSessionPolicy;
+  logRetention: LogRetentionConfig;
   updatedAt: string;
 }
 
@@ -53,6 +56,14 @@ export const DEFAULT_GLOBAL_SESSION_POLICY: GlobalSessionPolicy = {
   maxConcurrentSessions: DEFAULT_MAX_CONCURRENT_SESSIONS,
   requireAdminTwoFactor: false,
 };
+
+export function createDefaultLogRetentionConfig(now = new Date().toISOString()): LogRetentionConfig {
+  return {
+    retentionDays: DEFAULT_LOG_RETENTION_DAYS,
+    defaultViewMode: 'simple',
+    updatedAt: now,
+  };
+}
 
 export interface PersistedState {
   version: number;
@@ -178,6 +189,7 @@ function createInitialState(_shareRoot: string): PersistedState {
         updatedAt: null,
       },
       sessionPolicy: { ...DEFAULT_GLOBAL_SESSION_POLICY },
+      logRetention: createDefaultLogRetentionConfig(now),
       updatedAt: now,
     },
   };
@@ -278,6 +290,7 @@ class StateStore {
       }
     }
     if (!parsed.systemSettings || typeof parsed.systemSettings.mdnsName !== 'string') {
+      const now = new Date().toISOString();
       parsed.systemSettings = {
         mdnsName: getDefaultMdnsName(),
         webPort: serverConfig.mode === 'system' ? serverConfig.port : 80,
@@ -288,7 +301,8 @@ class StateStore {
           updatedAt: null,
         },
         sessionPolicy: { ...DEFAULT_GLOBAL_SESSION_POLICY },
-        updatedAt: new Date().toISOString(),
+        logRetention: createDefaultLogRetentionConfig(now),
+        updatedAt: now,
       };
       migrated = true;
     } else {
@@ -321,6 +335,19 @@ class StateStore {
         migrated = true;
       } else if (typeof parsed.systemSettings.sessionPolicy.requireAdminTwoFactor !== 'boolean') {
         parsed.systemSettings.sessionPolicy.requireAdminTwoFactor = false;
+        migrated = true;
+      }
+      if (
+        !parsed.systemSettings.logRetention ||
+        typeof parsed.systemSettings.logRetention.retentionDays !== 'number'
+      ) {
+        parsed.systemSettings.logRetention = createDefaultLogRetentionConfig();
+        migrated = true;
+      } else if (
+        parsed.systemSettings.logRetention.defaultViewMode !== 'simple' &&
+        parsed.systemSettings.logRetention.defaultViewMode !== 'detailed'
+      ) {
+        parsed.systemSettings.logRetention.defaultViewMode = 'simple';
         migrated = true;
       }
     }
