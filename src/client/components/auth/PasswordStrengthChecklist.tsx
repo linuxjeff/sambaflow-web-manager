@@ -37,12 +37,14 @@ export function isStrongPassword(password: string, username?: string): boolean {
   return evaluatePasswordRules(password, username).every((r) => r.passed);
 }
 
-export function generateStrongPassword(length = 12): string {
+export function generateStrongPassword(length = 12, username?: string): string {
+  const safeLength = Math.max(12, length);
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
   const lower = 'abcdefghijkmnopqrstuvwxyz';
   const digits = '23456789';
   const symbols = '!@#$%&*';
   const all = upper + lower + digits + symbols;
+  const cleanUser = username?.trim().toLowerCase() ?? '';
 
   const pick = (charset: string) => {
     const buf = new Uint32Array(1);
@@ -50,21 +52,29 @@ export function generateStrongPassword(length = 12): string {
     return charset[buf[0] % charset.length];
   };
 
-  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
-  while (chars.length < length) {
-    chars.push(pick(all));
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+    while (chars.length < safeLength) {
+      chars.push(pick(all));
+    }
+
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const buf = new Uint32Array(1);
+      window.crypto.getRandomValues(buf);
+      const j = buf[0] % (i + 1);
+      const tmp = chars[i];
+      chars[i] = chars[j];
+      chars[j] = tmp;
+    }
+
+    const candidate = chars.join('');
+    if (cleanUser.length < 3 || !candidate.toLowerCase().includes(cleanUser)) {
+      return candidate;
+    }
   }
 
-  for (let i = chars.length - 1; i > 0; i -= 1) {
-    const buf = new Uint32Array(1);
-    window.crypto.getRandomValues(buf);
-    const j = buf[0] % (i + 1);
-    const tmp = chars[i];
-    chars[i] = chars[j];
-    chars[j] = tmp;
-  }
-
-  return chars.join('');
+  // Fallback guaranteed safe return
+  return generateStrongPassword(safeLength);
 }
 
 export function PasswordStrengthChecklist({

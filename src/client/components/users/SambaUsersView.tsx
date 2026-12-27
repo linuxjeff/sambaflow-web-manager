@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Mail,
   Plus,
   ShieldCheck,
   ShieldOff,
@@ -17,7 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { SambaGroup, SambaShare, SambaUserAccount } from '../../../shared/types';
+import type { MdnsStatus, SambaGroup, SambaShare, SambaUserAccount } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiRequest } from '../../services/api';
 import { copyTextToClipboard } from '../../utils/clipboard';
@@ -31,6 +32,11 @@ import {
   type SimpleShareAccess,
   type WizardCreatedPayload,
 } from './CreateSambaUserWizardModal';
+import {
+  resolveSystemAccessUrl,
+  WelcomeEmailModal,
+  type WelcomeEmailTarget,
+} from './WelcomeEmailModal';
 
 type AccessLevel = 'none' | 'read' | 'write' | 'admin';
 
@@ -139,7 +145,7 @@ function getUserAccessibleShareNames(user: SambaUserAccount, shares: SambaShare[
 }
 
 export function SambaUsersView() {
-  const { token, hasPermission, logout } = useAuth();
+  const { token, user: currentUser, hasPermission, logout } = useAuth();
   const [tab, setTab] = useState<'users' | 'groups' | 'matrix'>('users');
   const [users, setUsers] = useState<SambaUserAccount[]>([]);
   const [groups, setGroups] = useState<SambaGroup[]>([]);
@@ -149,6 +155,11 @@ export function SambaUsersView() {
   const [twoFactorStatusByUsername, setTwoFactorStatusByUsername] = useState<
     Record<string, { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }>
   >({});
+  const [requireAdminTwoFactor, setRequireAdminTwoFactor] = useState<boolean>(false);
+  const [activeMdnsUrl, setActiveMdnsUrl] = useState<string | null>(null);
+  // In-memory only (never persisted to DB, localStorage, or sessionStorage)
+  const [tempPasswords, setTempPasswords] = useState<Record<string, string>>({});
+  const [emailModalUserId, setEmailModalUserId] = useState<string | null>(null);
   const [resetConfirmUser, setResetConfirmUser] = useState<SambaUserAccount | null>(null);
   const [resetting2fa, setResetting2fa] = useState(false);
   const [selectedShareId, setSelectedShareId] = useState<string>('');
@@ -211,6 +222,7 @@ export function SambaUsersView() {
           string,
           { enabled: boolean; enabledAt: string | null; panelUserId: string; isAdminProfile: boolean }
         >;
+        requireAdminTwoFactor?: boolean;
       }>('/api/samba', { token });
       setUsers(res.users);
       setGroups(res.groups);
@@ -218,6 +230,7 @@ export function SambaUsersView() {
       if (res.shareRootPath) setShareRootPath(res.shareRootPath);
       setWebAccessUsernames(res.webAccessUsernames ?? []);
       setTwoFactorStatusByUsername(res.twoFactorStatusByUsername ?? {});
+      setRequireAdminTwoFactor(Boolean(res.requireAdminTwoFactor));
       setSelectedShareId((prev) => prev || res.shares[0]?.id || '');
     } catch (err) {
       setNotice({
@@ -233,6 +246,22 @@ export function SambaUsersView() {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    void apiRequest<{ mdns: MdnsStatus }>('/api/system/mdns', { token })
+      .then((res) => {
+        if (!active) return;
+        setActiveMdnsUrl(res.mdns?.active && res.mdns.url ? res.mdns.url : null);
+      })
+      .catch(() => {
+        if (active) setActiveMdnsUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const openCreateUser = () => {
     setCreateWizardOpen(true);
   };
@@ -241,6 +270,9 @@ export function SambaUsersView() {
     setCreateWizardOpen(false);
     setCopiedLogin(false);
     setCreatedSummary(summary);
+    if (summary.user?.id && summary.tempPassword) {
+      setTempPasswords((prev) => ({ ...prev, [summary.user.id]: summary.tempPassword }));
+    }
     setNotice({
       kind: 'ok',
       text: `Usuário "${summary.username}" criado${
@@ -248,6 +280,9 @@ export function SambaUsersView() {
       }${summary.webAccess ? ' (Web + SMB)' : ' (somente SMB)'}.`,
     });
     await loadAll();
+    if (summary.user?.id) {
+      setEmailModalUserId(summary.user.id);
+    }
   };
 
   const openEditUser = (u: SambaUserAccount, forceEnableWeb = false) => {
@@ -332,6 +367,7 @@ export function SambaUsersView() {
             ? `Usuário "${editingUser.username}" atualizado. Aviso: ${res.warning}`
             : `Usuário "${editingUser.username}" atualizado.`,
         });
+        let openEmailForId: string | null = null;
         if (requiresPasswordForWebActivation || uPassword.length > 0) {
           setCopiedLogin(false);
           setCreatedSummary({
@@ -340,7 +376,19 @@ export function SambaUsersView() {
             mustChangePassword: uMustChangePassword,
             warning: res.warning,
           });
+          if (uPassword.length > 0) {
+            setTempPasswords((prev) => ({ ...prev, [editingUser.id]: uPassword }));
+            if (editingUser.username.toLowerCase() !== currentUser?.username.toLowerCase()) {
+              openEmailForId = editingUser.id;
+            }
+          }
         }
+        setUserModalOpen(false);
+        await loadAll();
+        if (openEmailForId) {
+          setEmailModalUserId(openEmailForId);
+        }
+        return;
       } else {
         const res = await apiRequest<{
           user: SambaUserAccount;
@@ -363,6 +411,9 @@ export function SambaUsersView() {
           },
         });
         const savedLogin = res.loginUsername || res.user?.username || targetUsername;
+        if (res.user?.id && uPassword) {
+          setTempPasswords((prev) => ({ ...prev, [res.user.id]: uPassword }));
+        }
         setCopiedLogin(false);
         setCreatedSummary({
           username: savedLogin,
@@ -376,9 +427,13 @@ export function SambaUsersView() {
             res.webAccountLinked ? ' com acesso via Web e SMB' : ' (somente SMB)'
           }.`,
         });
+        setUserModalOpen(false);
+        await loadAll();
+        if (res.user?.id) {
+          setEmailModalUserId(res.user.id);
+        }
+        return;
       }
-      setUserModalOpen(false);
-      await loadAll();
     } catch (err) {
       showModalValidationError(err instanceof Error ? err.message : 'Erro ao salvar usuário.');
     } finally {
@@ -391,6 +446,15 @@ export function SambaUsersView() {
     setNotice(null);
     try {
       await apiRequest(`/api/samba/users/${u.id}`, { method: 'DELETE', token });
+      setTempPasswords((prev) => {
+        if (!(u.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[u.id];
+        return next;
+      });
+      if (emailModalUserId === u.id) {
+        setEmailModalUserId(null);
+      }
       setNotice({ kind: 'ok', text: `Usuário "${u.username}" removido.` });
       await loadAll();
     } catch (err) {
@@ -400,6 +464,66 @@ export function SambaUsersView() {
       });
     }
   };
+
+  const handleGenerateTempPassword = async (targetUser: SambaUserAccount, newPassword: string) => {
+    if (!token) return;
+    const res = await apiRequest<{ user: SambaUserAccount; warning?: string }>(
+      `/api/samba/users/${targetUser.id}`,
+      {
+        method: 'PUT',
+        token,
+        body: {
+          password: newPassword,
+          mustChangePassword: true,
+        },
+      }
+    );
+    setTempPasswords((prev) => ({ ...prev, [targetUser.id]: newPassword }));
+    setNotice({
+      kind: 'ok',
+      text: res.warning
+        ? `Nova senha temporária gerada para "${targetUser.username}" (troca obrigatória no próximo acesso). Aviso: ${res.warning}`
+        : `Nova senha temporária gerada para "${targetUser.username}" (troca obrigatória no próximo acesso).`,
+    });
+    await loadAll();
+  };
+
+  const emailModalUser = useMemo(
+    () => (emailModalUserId ? users.find((u) => u.id === emailModalUserId) ?? null : null),
+    [emailModalUserId, users]
+  );
+
+  const emailModalTarget: WelcomeEmailTarget | null = useMemo(() => {
+    if (!emailModalUser) return null;
+    const lowerUser = emailModalUser.username.toLowerCase();
+    const hasWeb = webAccessUsernames.includes(lowerUser);
+    const twoFactorInfo = twoFactorStatusByUsername[lowerUser];
+    const twoFactorState = twoFactorInfo?.enabled
+      ? 'enabled'
+      : twoFactorInfo?.isAdminProfile && requireAdminTwoFactor
+        ? 'required'
+        : 'optional';
+
+    return {
+      id: emailModalUser.id,
+      username: emailModalUser.username,
+      displayName: emailModalUser.fullName || emailModalUser.username,
+      roleLabel: hasWeb ? 'Arquivos Web + Rede SMB' : 'Somente Rede SMB',
+      mustChangePassword: Boolean(emailModalUser.mustChangePassword),
+      twoFactorState,
+      isCurrentUser: lowerUser === (currentUser?.username ?? '').toLowerCase(),
+      canResetPassword: canWriteUsers,
+      accessibleShares: getUserAccessibleShareNames(emailModalUser, shares),
+    };
+  }, [
+    emailModalUser,
+    webAccessUsernames,
+    twoFactorStatusByUsername,
+    requireAdminTwoFactor,
+    currentUser?.username,
+    canWriteUsers,
+    shares,
+  ]);
 
   const handleConfirmReset2fa = async () => {
     if (!token || !resetConfirmUser || resetting2fa) return;
@@ -745,46 +869,54 @@ export function SambaUsersView() {
                         </span>
                       </td>
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                        {canWriteUsers ? (
-                          <div className="inline-flex items-center gap-2">
-                            {canResetThisUser2fa && (
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEmailModalUserId(u.id)}
+                            className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                          >
+                            <Mail className="h-3 w-3" />
+                            E-mail
+                          </button>
+                          {canWriteUsers && (
+                            <>
+                              {canResetThisUser2fa && (
+                                <button
+                                  type="button"
+                                  onClick={() => setResetConfirmUser(u)}
+                                  className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                                >
+                                  <ShieldOff className="h-3 w-3" />
+                                  Resetar 2FA
+                                </button>
+                              )}
+                              {!hasWeb && u.enabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditUser(u, true)}
+                                  className="rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                                >
+                                  Ativar Web
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => setResetConfirmUser(u)}
-                                className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                                onClick={() => openEditUser(u)}
+                                className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
-                                <ShieldOff className="h-3 w-3" />
-                                Resetar 2FA
+                                Editar
                               </button>
-                            )}
-                            {!hasWeb && u.enabled && (
                               <button
                                 type="button"
-                                onClick={() => openEditUser(u, true)}
-                                className="rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
+                                onClick={() => void handleDeleteUser(u)}
+                                className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
                               >
-                                Ativar Web
+                                <Trash2 className="h-3 w-3" />
+                                Excluir
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => openEditUser(u)}
-                              className="rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              Editar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteUser(u)}
-                              className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              Excluir
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400">Somente leitura</span>
-                        )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1477,6 +1609,19 @@ export function SambaUsersView() {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Welcome Email Credentials Modal */}
+      {emailModalTarget && emailModalUser && (
+        <WelcomeEmailModal
+          target={emailModalTarget}
+          tempPassword={tempPasswords[emailModalUser.id]}
+          accessUrl={resolveSystemAccessUrl(activeMdnsUrl)}
+          onGenerateTempPassword={(newPassword) =>
+            handleGenerateTempPassword(emailModalUser, newPassword)
+          }
+          onClose={() => setEmailModalUserId(null)}
+        />
       )}
     </div>
   );

@@ -140,6 +140,7 @@ sambaUsersRouter.get('/', requirePermission('users:read'), (_req, res) => {
     shares: state.shares,
     webAccessUsernames,
     twoFactorStatusByUsername,
+    requireAdminTwoFactor: Boolean(state.systemSettings.sessionPolicy?.requireAdminTwoFactor),
     shareRootPath: resolveConfinedPath(),
   });
 });

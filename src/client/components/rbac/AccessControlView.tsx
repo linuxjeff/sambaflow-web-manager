@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Mail,
   Pencil,
   Plus,
   Save,
@@ -28,6 +29,7 @@ import {
   type GlobalSessionPolicy,
   MAX_MAX_CONCURRENT_SESSIONS,
   MAX_SESSION_IDLE_TIMEOUT_MINUTES,
+  type MdnsStatus,
   type PermissionKey,
   type PermissionMeta,
   SESSION_MAX_LIFETIME_HOURS,
@@ -40,6 +42,11 @@ import {
   isStrongPassword,
   PasswordStrengthChecklist,
 } from '../auth/PasswordStrengthChecklist';
+import {
+  resolveSystemAccessUrl,
+  WelcomeEmailModal,
+  type WelcomeEmailTarget,
+} from '../users/WelcomeEmailModal';
 import {
   CONCURRENT_SESSION_PRESETS,
   formatConcurrentLabel,
@@ -77,6 +84,10 @@ export function AccessControlView() {
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [resetConfirmUser, setResetConfirmUser] = useState<AuthenticatedUser | null>(null);
   const [resetting2fa, setResetting2fa] = useState(false);
+  const [activeMdnsUrl, setActiveMdnsUrl] = useState<string | null>(null);
+  // In-memory only (never persisted to DB, localStorage, or sessionStorage)
+  const [tempPasswords, setTempPasswords] = useState<Record<string, string>>({});
+  const [emailModalUserId, setEmailModalUserId] = useState<string | null>(null);
 
   // Global & individual session policy controls
   const [globalIdleInput, setGlobalIdleInput] = useState<string>(
@@ -208,6 +219,22 @@ export function AccessControlView() {
     void loadRbac();
   }, [loadRbac]);
 
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    void apiRequest<{ mdns: MdnsStatus }>('/api/system/mdns', { token })
+      .then((res) => {
+        if (!active) return;
+        setActiveMdnsUrl(res.mdns?.active && res.mdns.url ? res.mdns.url : null);
+      })
+      .catch(() => {
+        if (active) setActiveMdnsUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const catalogByCategory = useMemo(() => {
     const map = new Map<string, PermissionMeta[]>();
     for (const item of data?.catalog ?? []) {
@@ -291,6 +318,7 @@ export function AccessControlView() {
     setSaving(true);
     setNotice(null);
     try {
+      let openEmailForId: string | null = null;
       if (editingUser) {
         await apiRequest(`/api/rbac/users/${editingUser.id}`, {
           method: 'PUT',
@@ -307,6 +335,10 @@ export function AccessControlView() {
           },
         });
         setNotice({ kind: 'ok', text: `Operador "${editingUser.username}" atualizado.` });
+        if (uPassword.length > 0 && editingUser.id !== currentUser?.id) {
+          setTempPasswords((prev) => ({ ...prev, [editingUser.id]: uPassword }));
+          openEmailForId = editingUser.id;
+        }
         if (editingUser.id === currentUser?.id) {
           await refreshUser();
         }
@@ -326,6 +358,10 @@ export function AccessControlView() {
           },
         });
         const savedLogin = res.user?.username || targetUsername;
+        if (res.user?.id && uPassword) {
+          setTempPasswords((prev) => ({ ...prev, [res.user.id]: uPassword }));
+          openEmailForId = res.user.id;
+        }
         setCopiedOperatorLogin(false);
         setCreatedOperator({
           username: savedLogin,
@@ -341,6 +377,9 @@ export function AccessControlView() {
       }
       setUserModalOpen(false);
       await loadRbac();
+      if (openEmailForId) {
+        setEmailModalUserId(openEmailForId);
+      }
     } catch (err) {
       showUserModalError(err instanceof Error ? err.message : 'Erro ao salvar operador.');
     } finally {
@@ -353,6 +392,15 @@ export function AccessControlView() {
     setNotice(null);
     try {
       await apiRequest(`/api/rbac/users/${u.id}`, { method: 'DELETE', token });
+      setTempPasswords((prev) => {
+        if (!(u.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[u.id];
+        return next;
+      });
+      if (emailModalUserId === u.id) {
+        setEmailModalUserId(null);
+      }
       setNotice({ kind: 'ok', text: `Conta "${u.username}" removida.` });
       await loadRbac();
     } catch (err) {
@@ -362,6 +410,51 @@ export function AccessControlView() {
       });
     }
   };
+
+  const handleGenerateTempPassword = async (targetUser: AuthenticatedUser, newPassword: string) => {
+    if (!token) return;
+    await apiRequest(`/api/rbac/users/${targetUser.id}`, {
+      method: 'PUT',
+      token,
+      body: {
+        password: newPassword,
+        mustChangePassword: true,
+      },
+    });
+    setTempPasswords((prev) => ({ ...prev, [targetUser.id]: newPassword }));
+    setNotice({
+      kind: 'ok',
+      text: `Nova senha temporária gerada para "${targetUser.username}" (troca obrigatória no próximo acesso).`,
+    });
+    await loadRbac();
+  };
+
+  const emailModalUser = useMemo(
+    () => (emailModalUserId ? data?.users.find((u) => u.id === emailModalUserId) ?? null : null),
+    [emailModalUserId, data?.users]
+  );
+
+  const emailModalTarget: WelcomeEmailTarget | null = useMemo(() => {
+    if (!emailModalUser) return null;
+    const requiresAdmin2fa = Boolean(data?.sessionPolicy?.requireAdminTwoFactor);
+    const isAdminAccount = emailModalUser.profileId !== 'profile-web-files';
+    const twoFactorState = emailModalUser.twoFactorEnabled
+      ? 'enabled'
+      : emailModalUser.twoFactorSetupRequired || (requiresAdmin2fa && isAdminAccount)
+        ? 'required'
+        : 'optional';
+
+    return {
+      id: emailModalUser.id,
+      username: emailModalUser.username,
+      displayName: emailModalUser.fullName || emailModalUser.username,
+      roleLabel: emailModalUser.profileName,
+      mustChangePassword: Boolean(emailModalUser.mustChangePassword),
+      twoFactorState,
+      isCurrentUser: emailModalUser.id === currentUser?.id,
+      canResetPassword: true,
+    };
+  }, [emailModalUser, data?.sessionPolicy?.requireAdminTwoFactor, currentUser?.id]);
 
   const handleConfirmReset2fa = async () => {
     if (!token || !resetConfirmUser || resetting2fa) return;
@@ -919,36 +1012,44 @@ export function AccessControlView() {
                         </td>
                         <td className="px-5 py-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-2">
-                          {u.twoFactorEnabled && (
                             <button
                               type="button"
-                              onClick={() => setResetConfirmUser(u)}
-                              className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                              onClick={() => setEmailModalUserId(u.id)}
+                              className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 px-2.5 py-1 text-xs font-medium text-sky-800 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50"
                             >
-                              <ShieldOff className="h-3 w-3" />
-                              Resetar 2FA
+                              <Mail className="h-3 w-3" />
+                              E-mail
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openEditUser(u)}
-                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <Pencil className="h-3 w-3" />
-                            Editar
-                          </button>
-                          {u.id !== currentUser?.id && (
+                            {u.twoFactorEnabled && (
+                              <button
+                                type="button"
+                                onClick={() => setResetConfirmUser(u)}
+                                className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60"
+                              >
+                                <ShieldOff className="h-3 w-3" />
+                                Resetar 2FA
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => void handleDeleteUser(u)}
-                              className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                              onClick={() => openEditUser(u)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                             >
-                              <Trash2 className="h-3 w-3" />
-                              Excluir
+                              <Pencil className="h-3 w-3" />
+                              Editar
                             </button>
-                          )}
-                        </div>
-                      </td>
+                            {u.id !== currentUser?.id && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteUser(u)}
+                                className="inline-flex items-center gap-1 rounded border border-red-200 dark:border-red-900/70 px-2.5 py-1 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Excluir
+                              </button>
+                            )}
+                          </div>
+                        </td>
                     </tr>
                   );
                 })
@@ -1563,6 +1664,19 @@ export function AccessControlView() {
               void refreshUser({ backgroundSync: true });
             }
           }}
+        />
+      )}
+
+      {/* Welcome Email Credentials Modal */}
+      {emailModalTarget && emailModalUser && (
+        <WelcomeEmailModal
+          target={emailModalTarget}
+          tempPassword={tempPasswords[emailModalUser.id]}
+          accessUrl={resolveSystemAccessUrl(activeMdnsUrl)}
+          onGenerateTempPassword={(newPassword) =>
+            handleGenerateTempPassword(emailModalUser, newPassword)
+          }
+          onClose={() => setEmailModalUserId(null)}
         />
       )}
     </div>

@@ -173,10 +173,13 @@ function computeEffectiveShareAccess(
 }
 
 export interface WizardCreatedPayload {
+  user: SambaUserAccount;
   username: string;
+  tempPassword: string;
   webAccess: boolean;
   mustChangePassword: boolean;
   createdShareName?: string;
+  accessibleShares: string[];
   accessibleSharesCount: number;
   warning?: string;
 }
@@ -475,15 +478,20 @@ export function CreateSambaUserWizardModal({
       });
 
       const savedLogin = res.loginUsername || res.user?.username || normalizedUsername;
-      const totalAccessible =
-        accessibleExistingShares.length + (res.createdShare ? 1 : 0);
+      const accessibleShareNames = [
+        ...accessibleExistingShares.map(({ share }) => share.name),
+        ...(res.createdShare ? [res.createdShare.name] : []),
+      ];
 
       await onCreated({
+        user: res.user,
         username: savedLogin,
+        tempPassword: password,
         webAccess: Boolean(res.webAccountLinked),
         mustChangePassword,
         createdShareName: res.createdShare?.name,
-        accessibleSharesCount: totalAccessible,
+        accessibleShares: accessibleShareNames,
+        accessibleSharesCount: accessibleShareNames.length,
         warning: res.warning,
       });
     } catch (err) {
@@ -677,7 +685,7 @@ export function CreateSambaUserWizardModal({
                   <button
                     type="button"
                     onClick={() => {
-                      const generated = generateStrongPassword(12);
+                      const generated = generateStrongPassword(12, normalizedUsername);
                       setPassword(generated);
                       setConfirmPassword(generated);
                       setShowPassword(true);
